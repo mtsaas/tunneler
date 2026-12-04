@@ -211,7 +211,7 @@ func (s *Server) authorizeNewPeer(w http.ResponseWriter, r *http.Request, client
 		}
 	} else {
 		if s.Approve == nil {
-			s.writeError(w, http.StatusForbidden, CodePairingCodeRequired, fmt.Sprintf("agent on %s is not interactive; run \"tunneler auth agent pair\" on %s and pass the pairing token or --code", s.hostLabel(), s.hostLabel()))
+			s.writeError(w, http.StatusForbidden, CodePairingCodeRequired, fmt.Sprintf("auth server on %s is not interactive; run \"tunneler auth serve pair\" on %s and pass the pairing token or --code", s.hostLabel(), s.hostLabel()))
 			return nil, errors.New("pairing code required")
 		}
 		if strings.TrimSpace(req.Nonce) == "" {
@@ -296,7 +296,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrReauthRequired) {
 			s.Log.Warn(fmt.Sprintf("Peer %s requested a token, but local login on %s needs renewal", peer.Name, s.hostLabel()), "peer", peer.Name)
-			s.writeError(w, http.StatusUnauthorized, CodeReauthRequired, fmt.Sprintf("agent on %s needs a fresh login; run \"tunneler auth login\" on %s", s.hostLabel(), s.hostLabel()))
+			s.writeError(w, http.StatusUnauthorized, CodeReauthRequired, fmt.Sprintf("auth server on %s needs a fresh login; run \"tunneler auth login\" on %s", s.hostLabel(), s.hostLabel()))
 			return
 		}
 		s.writeError(w, http.StatusInternalServerError, CodeBadRequest, err.Error())
