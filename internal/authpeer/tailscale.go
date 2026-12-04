@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -141,13 +142,246 @@ func findTailscaleBinary() string {
 	if p, err := exec.LookPath("tailscale"); err == nil {
 		return p
 	}
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		const appBin = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 		if info, err := os.Stat(appBin); err == nil && !info.IsDir() {
 			return appBin
 		}
+	case "windows":
+		for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			root := os.Getenv(env)
+			if root == "" {
+				continue
+			}
+			p := filepath.Join(root, "Tailscale", "tailscale.exe")
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+				return p
+			}
+		}
 	}
 	return ""
+}
+
+// TailscaleSelfInfo holds best-effort Tailscale identity metadata for the
+// local node, obtained from `tailscale status --json --peers=false`.
+type TailscaleSelfInfo struct {
+	ShortName       string
+	DNSName         string
+	MagicDNSSuffix  string
+	MagicDNSEnabled bool
+	IPs             []netip.Addr
+}
+
+// TailscaleSelf queries the local Tailscale CLI for this node's Tailnet
+// MagicDNS name and IPs. It returns nil if Tailscale is unavailable.
+func TailscaleSelf() *TailscaleSelfInfo {
+	bin := findTailscaleBinary()
+	if bin == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "status", "--json", "--peers=false").Output()
+	if err != nil {
+		return nil
+	}
+	return parseTailscaleStatusJSON(out)
+}
+
+func parseTailscaleStatusJSON(data []byte) *TailscaleSelfInfo {
+	var payload struct {
+		MagicDNSSuffix string `json:"MagicDNSSuffix"`
+		CurrentTailnet *struct {
+			MagicDNSSuffix  string `json:"MagicDNSSuffix"`
+			MagicDNSEnabled *bool  `json:"MagicDNSEnabled"`
+		} `json:"CurrentTailnet"`
+		Self *struct {
+			DNSName      string   `json:"DNSName"`
+			TailscaleIPs []string `json:"TailscaleIPs"`
+		} `json:"Self"`
+		TailscaleIPs []string `json:"TailscaleIPs"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil
+	}
+	var dnsName string
+	rawIPs := payload.TailscaleIPs
+	if payload.Self != nil {
+		dnsName = strings.TrimSuffix(strings.TrimSpace(payload.Self.DNSName), ".")
+		if len(payload.Self.TailscaleIPs) > 0 {
+			rawIPs = payload.Self.TailscaleIPs
+		}
+	}
+	suffix := strings.Trim(strings.TrimSpace(payload.MagicDNSSuffix), ".")
+	if suffix == "" && payload.CurrentTailnet != nil {
+		suffix = strings.Trim(strings.TrimSpace(payload.CurrentTailnet.MagicDNSSuffix), ".")
+	}
+	var shortName string
+	if dnsName != "" {
+		if suffix != "" && len(dnsName) > len(suffix)+1 &&
+			strings.EqualFold(dnsName[len(dnsName)-len(suffix)-1:], "."+suffix) {
+			shortName = dnsName[:len(dnsName)-len(suffix)-1]
+		} else if i := strings.IndexByte(dnsName, '.'); i > 0 {
+			shortName = dnsName[:i]
+		} else {
+			shortName = dnsName
+		}
+	}
+	var v4, v6 []netip.Addr
+	for _, s := range rawIPs {
+		addr, err := netip.ParseAddr(strings.TrimSpace(s))
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !IsTailscaleIP(addr) {
+			continue
+		}
+		if addr.Is4() {
+			v4 = append(v4, addr)
+		} else {
+			v6 = append(v6, addr)
+		}
+	}
+	ips := append(v4, v6...)
+	if shortName == "" && dnsName == "" && len(ips) == 0 {
+		return nil
+	}
+	magicDNS := dnsName != ""
+	if payload.CurrentTailnet != nil && payload.CurrentTailnet.MagicDNSEnabled != nil {
+		magicDNS = *payload.CurrentTailnet.MagicDNSEnabled
+	}
+	return &TailscaleSelfInfo{
+		ShortName:       shortName,
+		DNSName:         dnsName,
+		MagicDNSSuffix:  suffix,
+		MagicDNSEnabled: magicDNS,
+		IPs:             ips,
+	}
+}
+
+func (info *TailscaleSelfInfo) hasIP(target netip.Addr) bool {
+	if info == nil {
+		return false
+	}
+	target = target.Unmap()
+	for _, ip := range info.IPs {
+		if ip.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+// AgentAddressInfo describes the display hostname and reachable --via targets
+// for an auth agent bound to a specific listener address.
+type AgentAddressInfo struct {
+	DisplayHost string
+	Via         []string
+	IsTailscale bool
+}
+
+// ResolveAgentAddress picks the agent's display hostname and only the --via
+// target(s) that actually route to the bound listenAddr.
+func ResolveAgentAddress(listenAddr string, tsSelf *TailscaleSelfInfo, localHostname string) AgentAddressInfo {
+	localHostname = strings.TrimSpace(localHostname)
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return AgentAddressInfo{
+			DisplayHost: localHostname,
+			Via:         []string{listenAddr},
+		}
+	}
+	formatVia := func(h string) string {
+		if port == "" || port == strconv.Itoa(DefaultPort) {
+			return h
+		}
+		return net.JoinHostPort(h, port)
+	}
+
+	addr, parseErr := netip.ParseAddr(host)
+	if parseErr != nil {
+		// Explicit hostname passed (e.g. "auth agent pair --address marco-macbook-pro").
+		display := host
+		if display == "" {
+			display = localHostname
+		}
+		isTS := tsSelf != nil && ((tsSelf.ShortName != "" && strings.EqualFold(host, tsSelf.ShortName)) ||
+			(tsSelf.DNSName != "" && strings.EqualFold(strings.TrimSuffix(host, "."), tsSelf.DNSName)))
+		return AgentAddressInfo{
+			DisplayHost: display,
+			Via:         []string{formatVia(host)},
+			IsTailscale: isTS,
+		}
+	}
+	addr = addr.Unmap()
+
+	// Wildcard bind (0.0.0.0 / ::) accepts connections on all interfaces.
+	if addr.IsUnspecified() {
+		var via []string
+		addVia := func(v string) {
+			for _, existing := range via {
+				if strings.EqualFold(existing, v) {
+					return
+				}
+			}
+			via = append(via, v)
+		}
+		display := localHostname
+		if tsSelf != nil {
+			if tsSelf.ShortName != "" {
+				display = tsSelf.ShortName
+			}
+			if tsSelf.ShortName != "" && tsSelf.MagicDNSEnabled {
+				addVia(formatVia(tsSelf.ShortName))
+			} else if len(tsSelf.IPs) > 0 {
+				addVia(formatVia(tsSelf.IPs[0].String()))
+			}
+		}
+		if localHostname != "" {
+			addVia(formatVia(localHostname))
+		}
+		if len(via) == 0 {
+			via = []string{listenAddr}
+		}
+		return AgentAddressInfo{
+			DisplayHost: display,
+			Via:         via,
+		}
+	}
+
+	// Tailscale IP bind: only Tailnet routes can reach this listener.
+	if IsTailscaleIP(addr) {
+		matchesSelf := tsSelf != nil && (len(tsSelf.IPs) == 0 || tsSelf.hasIP(addr))
+		isTS := matchesSelf || tsSelf == nil
+		display := localHostname
+		viaHost := addr.String()
+		if matchesSelf && tsSelf.ShortName != "" {
+			display = tsSelf.ShortName
+			if tsSelf.MagicDNSEnabled {
+				viaHost = tsSelf.ShortName
+			}
+		}
+		if display == "" {
+			display = addr.String()
+		}
+		return AgentAddressInfo{
+			DisplayHost: display,
+			Via:         []string{formatVia(viaHost)},
+			IsTailscale: isTS,
+		}
+	}
+
+	// Specific non-Tailscale IP (LAN IP or loopback): only that IP routes here.
+	display := localHostname
+	if display == "" {
+		display = addr.String()
+	}
+	return AgentAddressInfo{
+		DisplayHost: display,
+		Via:         []string{formatVia(addr.String())},
+	}
 }
 
 // DefaultListenAddr returns "<tailscale-ip>:41920" for the first local
