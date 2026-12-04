@@ -31,23 +31,41 @@ Exits with 3 if you are not logged in.`,
 			}
 			token, _ := c.token(cmd.Context())
 
+			renewable := c.state.RefreshToken != "" || c.state.Peer.Address != ""
 			if outputJSON {
 				st, err := c.AuthStatus(cmd.Context())
 				if err != nil {
 					return err
 				}
-				result(map[string]any{
+				out := map[string]any{
 					"server":           c.state.Server,
 					"token_expires_at": jwtExpiry(token),
-					"renewable":        c.state.RefreshToken != "",
+					"renewable":        renewable,
 					"identity":         st,
-				}, "")
+				}
+				if c.state.Peer.Address != "" {
+					out["via"] = c.state.Peer.Address
+					if c.state.Peer.AgentHost != "" {
+						out["via_host"] = c.state.Peer.AgentHost
+					}
+				}
+				result(out, "")
 				return nil
 			}
 			fmt.Printf("Coordinator: %s\n\n", c.state.Server)
 			fmt.Println("1. Your ID token, as the identity provider issued it")
-			fmt.Printf("   expires %s; %s\n\n", jwtExpiry(token).Local().Format(time.DateTime),
-				map[bool]string{true: "renews itself with a refresh token", false: "no refresh token, so you will need to log in again"}[c.state.RefreshToken != ""])
+			renewNote := "no refresh token, so you will need to log in again"
+			switch {
+			case c.state.Peer.Address != "":
+				peerLabel := c.state.Peer.Address
+				if c.state.Peer.AgentHost != "" {
+					peerLabel = fmt.Sprintf("%s (%s)", c.state.Peer.AgentHost, c.state.Peer.Address)
+				}
+				renewNote = "renews via auth peer " + printable(peerLabel)
+			case c.state.RefreshToken != "":
+				renewNote = "renews itself with a refresh token"
+			}
+			fmt.Printf("   expires %s; %s\n\n", jwtExpiry(token).Local().Format(time.DateTime), renewNote)
 			printClaims(token)
 
 			st, err := c.AuthStatus(cmd.Context())

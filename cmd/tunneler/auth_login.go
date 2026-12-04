@@ -7,18 +7,23 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
+
+	"github.com/mtsaas/tunneler/internal/authpeer"
 )
 
 func authLoginCmd() *cobra.Command {
 	var deviceCode bool
+	var via, code, name string
 	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Log in with your organization's identity provider",
@@ -29,13 +34,46 @@ Opens your browser to sign in. Over SSH, on Linux without a display, or with
 and enter the code.
 
 Sign in in the browser if your organization requires a managed device; the
-device code flow cannot show the identity provider which device signs in.`,
+device code flow cannot show the identity provider which device signs in.
+
+On an unenrolled machine, use --via to borrow short-lived ID tokens from an
+enrolled machine on the same Tailnet running "tunneler auth agent". The
+enrolled machine keeps its refresh token; this machine receives only
+short-lived ID tokens and connects directly to the coordinator.`,
+		Example: `$ tunneler auth login
+$ tunneler auth login --via clark-mbp
+$ tunneler auth login --via tpair_1_...`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if via != "" && deviceCode {
+				return usageError{errors.New("--via and --device-code cannot be used together")}
+			}
+			if via == "" && (code != "" || name != "") {
+				return usageError{errors.New("--code and --name require --via")}
+			}
 			c, err := loadClient()
 			if err != nil {
 				return err
+			}
+			if via != "" {
+				if err := c.loginVia(ctx, via, code, name, result); err != nil {
+					return err
+				}
+				peerLabel := c.state.Peer.AgentHost
+				if peerLabel == "" {
+					peerLabel = c.state.Peer.Address
+				}
+				result(map[string]any{
+					"event":            "logged_in",
+					"server":           c.Server,
+					"via":              peerLabel,
+					"peer_address":     c.state.Peer.Address,
+					"token_expires_at": jwtExpiry(c.state.IDToken),
+					"renewable":        true,
+				}, fmt.Sprintf("\nLogged in via %s (coordinator: %s). To see what you can reach:\n\n    tunneler services list",
+					printable(peerLabel), printable(c.Server)))
+				return nil
 			}
 			// A person must do the signing in. With JSON output an agent gets
 			// what it needs to ask them, and the command then waits as usual.
@@ -48,7 +86,126 @@ device code flow cannot show the identity provider which device signs in.`,
 		},
 	}
 	cmd.Flags().BoolVar(&deviceCode, "device-code", false, "sign in with a code in any browser, instead of opening one here")
+	cmd.Flags().StringVar(&via, "via", "", "authenticate via an enrolled machine running \"tunneler auth agent\" (host[:port] or pairing token)")
+	cmd.Flags().StringVar(&code, "code", "", "one-time pairing code from \"tunneler auth agent pair\"")
+	cmd.Flags().StringVar(&name, "name", "", "name for this machine when pairing (defaults to hostname)")
 	return cmd
+}
+
+func (c *client) loginVia(ctx context.Context, via, code, name string, prompt func(event any, text string)) error {
+	var addr, expectedFP string
+	if authpeer.IsPairToken(via) {
+		if code != "" {
+			return usageError{errors.New("do not pass --code when --via is already a pairing token")}
+		}
+		pt, err := authpeer.DecodePairToken(via)
+		if err != nil {
+			return usageError{err}
+		}
+		addr, expectedFP, code = pt.Address, pt.ServerFingerprint, pt.Code
+	} else {
+		var err error
+		addr, err = authpeer.NormalizeAddress(via)
+		if err != nil {
+			return usageError{err}
+		}
+	}
+
+	hostname, _ := os.Hostname()
+	username := ""
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	if name == "" {
+		name = hostname
+	}
+
+	// Reuse the existing client keypair when re-pairing with the same agent so
+	// we stay mapped to the same trusted peer entry.
+	var existingCert, existingKey string
+	if c.state.Peer.Address == addr && c.state.Peer.ClientCertPEM != "" && c.state.Peer.ClientKeyPEM != "" {
+		existingCert, existingKey = c.state.Peer.ClientCertPEM, c.state.Peer.ClientKeyPEM
+	}
+
+	res, err := authpeer.Pair(ctx, authpeer.PairOptions{
+		Address:                   addr,
+		ExpectedServerFingerprint: expectedFP,
+		Code:                      code,
+		Name:                      name,
+		Hostname:                  hostname,
+		Username:                  username,
+		Server:                    c.Server,
+		ClientCertPEM:             existingCert,
+		ClientKeyPEM:              existingKey,
+		OnWaiting: func(sasCode, serverFP string) {
+			prompt(map[string]any{
+				"event":              "peer_approval",
+				"peer":               addr,
+				"verification_code":  sasCode,
+				"server_fingerprint": serverFP,
+			}, fmt.Sprintf("Waiting for %s to approve this machine.\n\n    Verification code: %s\n\nConfirm this code matches on %s...",
+				printable(addr), sasCode, printable(addr)))
+		},
+	})
+	if err != nil {
+		var agentErr *authpeer.AgentError
+		if errors.As(err, &agentErr) {
+			host := agentErr.AgentHost
+			if host == "" {
+				host = addr
+			}
+			switch agentErr.Code {
+			case authpeer.CodeReauthRequired, authpeer.CodePairingDenied, authpeer.CodePairingCodeRequired, authpeer.CodeServerMismatch:
+				return &peerError{
+					err:         fmt.Errorf("%w: %w: %s", errNotLoggedIn, errPeerAuth, agentErr.Message),
+					peerCode:    agentErr.Code,
+					peerHost:    host,
+					peerAddress: addr,
+				}
+			}
+			return &peerError{
+				err:         fmt.Errorf("%w: %s", errPeerUnavailable, agentErr.Message),
+				peerCode:    agentErr.Code,
+				peerHost:    host,
+				peerAddress: addr,
+			}
+		}
+		return &peerError{
+			err:         fmt.Errorf("%w: cannot reach auth peer %s: %w; make sure \"tunneler auth agent\" is running there", errPeerUnavailable, addr, err),
+			peerCode:    "unreachable",
+			peerHost:    addr,
+			peerAddress: addr,
+		}
+	}
+	server := strings.TrimRight(strings.TrimSpace(res.Response.Server), "/")
+	if err := validateCoordinatorURL(server); err != nil {
+		return fmt.Errorf("auth peer returned an invalid coordinator URL: %w", err)
+	}
+	if res.Response.IDToken == "" {
+		return errors.New("auth peer returned no ID token")
+	}
+	return c.storePeerLogin(ctx, server, res.Response.IDToken, authPeerState{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		AgentHost:         res.Response.AgentHost,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	})
+}
+
+func validateCoordinatorURL(server string) error {
+	if server == "" {
+		return errors.New("coordinator URL is empty")
+	}
+	u, err := url.Parse(server)
+	if err != nil {
+		return err
+	}
+	loopback := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return errors.New("coordinator URL must use https://")
+	}
+	return nil
 }
 
 // login signs a person in at the identity provider that the coordinator

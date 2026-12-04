@@ -194,10 +194,10 @@ With "tunneler connect -- COMMAND", stdout, stderr, and the exit status
 belong to COMMAND. "--output json" does not turn SQL results into JSON.
 
 "code" is one of: usage, not_logged_in, access_denied, ambiguous_selector,
-service_unavailable, error. Sharing also uses idempotency_conflict,
-quota_exceeded, upstream_unavailable, startup_timeout, publisher_unavailable,
-share_ended, unknown_share, sharing_disabled, and cleanup_pending.
-See "tunneler help exit-codes".
+service_unavailable, peer_unavailable, error. Sharing also uses
+idempotency_conflict, quota_exceeded, upstream_unavailable, startup_timeout,
+publisher_unavailable, share_ended, unknown_share, sharing_disabled, and
+cleanup_pending. See "tunneler help exit-codes".
 
 "matches" accompanies ambiguous_selector: the services that matched. Add
 name=SERVICE to the selector and try again.
@@ -221,6 +221,8 @@ in readiness or inspection. Unknown remote state is not confirmed cleanup.
   {"event": "browser", "url"}
 or, over SSH or with --device-code,
   {"event": "device_code", "verification_uri", "user_code"}
+or, with --via on an unenrolled machine awaiting approval,
+  {"event": "peer_approval", "peer", "verification_code", "server_fingerprint"}
 for them to act on, waits, then writes {"event": "logged_in"}.
 
 To run a database command, prefer "tunneler connect -- COMMAND": nothing

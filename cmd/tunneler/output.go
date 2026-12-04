@@ -58,6 +58,26 @@ type usageError struct{ error }
 // errNotLoggedIn marks errors that "tunneler auth login" resolves.
 var errNotLoggedIn = errors.New("not logged in")
 
+// errPeerAuth marks auth failures from a remote auth peer so authed() does not
+// fall back to local browser or device-code sign-in on an unenrolled machine.
+var errPeerAuth = errors.New("auth peer")
+
+// errPeerUnavailable marks a paired auth peer that cannot be reached right now.
+var errPeerUnavailable = errors.New("auth peer unavailable")
+
+// peerError attaches structured peer metadata to an auth error so scripts and
+// LLMs using --output json can tell which machine needs action without parsing
+// error prose.
+type peerError struct {
+	err         error
+	peerCode    string
+	peerHost    string
+	peerAddress string
+}
+
+func (e *peerError) Error() string { return e.err.Error() }
+func (e *peerError) Unwrap() error { return e.err }
+
 // classify returns the stable code and exit status for an error.
 func classify(err error) (code string, status int) {
 	var apiErr *api.Error
@@ -69,6 +89,8 @@ func classify(err error) (code string, status int) {
 		return "usage", exitUsage
 	case errors.Is(err, errNotLoggedIn):
 		return "not_logged_in", exitNotLoggedIn
+	case errors.Is(err, errPeerUnavailable):
+		return "peer_unavailable", exitUnavailable
 	case errors.As(err, new(shareError)):
 		var shareErr shareError
 		errors.As(err, &shareErr)
@@ -118,12 +140,18 @@ func fail(w io.Writer, err error) int {
 	}
 	if outputJSON {
 		out := struct {
-			Error     string        `json:"error"`
-			Code      string        `json:"code"`
-			Matches   []api.Cluster `json:"matches,omitempty"`
-			ShareID   string        `json:"share_id,omitempty"`
-			RequestID string        `json:"request_id,omitempty"`
+			Error       string        `json:"error"`
+			Code        string        `json:"code"`
+			PeerCode    string        `json:"peer_code,omitempty"`
+			PeerHost    string        `json:"peer_host,omitempty"`
+			PeerAddress string        `json:"peer_address,omitempty"`
+			Matches     []api.Cluster `json:"matches,omitempty"`
+			ShareID     string        `json:"share_id,omitempty"`
+			RequestID   string        `json:"request_id,omitempty"`
 		}{Error: err.Error(), Code: code}
+		if pe := (*peerError)(nil); errors.As(err, &pe) {
+			out.PeerCode, out.PeerHost, out.PeerAddress = pe.peerCode, pe.peerHost, pe.peerAddress
+		}
 		if apiErr := (*api.Error)(nil); errors.As(err, &apiErr) {
 			out.Matches = apiErr.Matches
 		}

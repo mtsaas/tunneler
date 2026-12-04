@@ -1,0 +1,392 @@
+package authpeer
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func startTestAgent(t *testing.T, srv *Server) (addr, serverFP string) {
+	t.Helper()
+	tlsCfg, fp, err := srv.TLSConfig(t.Context())
+	if err != nil {
+		t.Fatalf("TLSConfig: %v", err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	httpSrv := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go httpSrv.Serve(ln)
+	t.Cleanup(func() {
+		httpSrv.Close()
+		ln.Close()
+	})
+	return ln.Addr().String(), fp
+}
+
+func TestNormalizeAddress(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"clark-mbp", "clark-mbp:41920", false},
+		{"clark-mbp:9999", "clark-mbp:9999", false},
+		{"100.64.0.5", "100.64.0.5:41920", false},
+		{"100.64.0.5:41921", "100.64.0.5:41921", false},
+		{"[fd7a:115c:a1e0::1]", "[fd7a:115c:a1e0::1]:41920", false},
+		{"[fd7a:115c:a1e0::1]:42000", "[fd7a:115c:a1e0::1]:42000", false},
+		{"https://clark-mbp", "clark-mbp:41920", false},
+		{"https://clark-mbp:41922/", "clark-mbp:41922", false},
+		{"http://clark-mbp:41920", "", true},
+		{"https://clark-mbp/v1/token", "", true},
+		{"", "", true},
+		{"clark-mbp:99999", "", true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeAddress(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("NormalizeAddress(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeAddress(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestValidateListenAddr(t *testing.T) {
+	allowed := []string{
+		"100.64.0.1:41920",
+		"100.127.255.254:41920",
+		"[fd7a:115c:a1e0::1]:41920",
+		"127.0.0.1:41920",
+		"[::1]:41920",
+		"localhost:41920",
+	}
+	for _, addr := range allowed {
+		if err := ValidateListenAddr(addr, false); err != nil {
+			t.Errorf("ValidateListenAddr(%q, false) unexpected error: %v", addr, err)
+		}
+	}
+	denied := []string{
+		":41920",
+		"0.0.0.0:41920",
+		"[::]:41920",
+		"192.168.1.10:41920",
+		"10.0.0.5:41920",
+	}
+	for _, addr := range denied {
+		if err := ValidateListenAddr(addr, false); err == nil {
+			t.Errorf("ValidateListenAddr(%q, false) succeeded, want error", addr)
+		}
+		if err := ValidateListenAddr(addr, true); err != nil {
+			t.Errorf("ValidateListenAddr(%q, true) unexpected error: %v", addr, err)
+		}
+	}
+	if !IsTailscaleIP(netip.MustParseAddr("100.100.100.100")) {
+		t.Fatal("expected 100.100.100.100 to be a Tailscale IP")
+	}
+	if IsTailscaleIP(netip.MustParseAddr("192.168.1.1")) {
+		t.Fatal("expected 192.168.1.1 not to be a Tailscale IP")
+	}
+}
+
+func TestComputeSASBinding(t *testing.T) {
+	a := ComputeSAS("sha256:aaa", "sha256:bbb", "nonce1")
+	if len(a) != 7 || a[3] != '-' {
+		t.Fatalf("unexpected SAS format: %q", a)
+	}
+	if a != ComputeSAS("SHA256:AAA", "sha256:bbb", "nonce1") {
+		t.Fatal("SAS should be case-insensitive for fingerprints")
+	}
+	if a == ComputeSAS("sha256:ccc", "sha256:bbb", "nonce1") {
+		t.Fatal("SAS must change when server fingerprint changes")
+	}
+	if a == ComputeSAS("sha256:aaa", "sha256:ddd", "nonce1") {
+		t.Fatal("SAS must change when client fingerprint changes")
+	}
+	if a == ComputeSAS("sha256:aaa", "sha256:bbb", "nonce2") {
+		t.Fatal("SAS must change when nonce changes")
+	}
+}
+
+func TestInteractiveSASPairingRefreshAndRevoke(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	var currentTok atomic.Value
+	currentTok.Store("id-token-v1")
+	var serverSAS, clientSAS string
+
+	srv := &Server{
+		Store:    store,
+		Hostname: "clark-mbp",
+		CurrentServer: func(context.Context) (string, error) {
+			return "https://tunneler.example.com", nil
+		},
+		TokenProvider: func(context.Context) (string, string, time.Time, error) {
+			return "https://tunneler.example.com", currentTok.Load().(string), time.Now().Add(time.Hour), nil
+		},
+		Approve: func(_ context.Context, req ApprovalRequest) (bool, error) {
+			serverSAS = req.SASCode
+			return req.Name == "build-box-01", nil
+		},
+		WhoIs: func(context.Context, string) (*WhoIsInfo, error) {
+			return &WhoIsInfo{NodeName: "build-box-01", LoginName: "clark@example.com"}, nil
+		},
+	}
+	addr, wantServerFP := startTestAgent(t, srv)
+
+	res, err := Pair(t.Context(), PairOptions{
+		Address:  addr,
+		Name:     "build-box-01",
+		Hostname: "build-box-01",
+		Username: "clark",
+		OnWaiting: func(sas, _ string) {
+			clientSAS = sas
+		},
+	})
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	if clientSAS == "" || clientSAS != serverSAS {
+		t.Fatalf("SAS mismatch: client=%q server=%q", clientSAS, serverSAS)
+	}
+	if !EqualFingerprint(res.ServerFingerprint, wantServerFP) {
+		t.Fatalf("pinned server fingerprint = %q, want %q", res.ServerFingerprint, wantServerFP)
+	}
+	if res.Response.IDToken != "id-token-v1" || res.Response.Server != "https://tunneler.example.com" {
+		t.Fatalf("unexpected pair response: %+v", res.Response)
+	}
+
+	// Token refresh picks up rotated token from enrolled machine.
+	currentTok.Store("id-token-v2")
+	peerCfg := PeerConfig{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}
+	tokResp, err := FetchToken(t.Context(), peerCfg, "https://tunneler.example.com")
+	if err != nil {
+		t.Fatalf("FetchToken: %v", err)
+	}
+	if tokResp.IDToken != "id-token-v2" {
+		t.Fatalf("IDToken = %q, want id-token-v2", tokResp.IDToken)
+	}
+
+	// Server mismatch is rejected.
+	_, err = FetchToken(t.Context(), peerCfg, "https://other.example.com")
+	var agentErr *AgentError
+	if !errors.As(err, &agentErr) || agentErr.Code != CodeServerMismatch {
+		t.Fatalf("server mismatch err = %v, want CodeServerMismatch", err)
+	}
+
+	// Revoking the peer immediately blocks future token requests.
+	revoked, err := store.RevokePeer(t.Context(), "build-box-01")
+	if err != nil || revoked.Name != "build-box-01" {
+		t.Fatalf("RevokePeer = %+v, %v", revoked, err)
+	}
+	_, err = FetchToken(t.Context(), peerCfg, "https://tunneler.example.com")
+	if !errors.As(err, &agentErr) || agentErr.Code != CodePeerRevoked {
+		t.Fatalf("post-revoke FetchToken err = %v, want CodePeerRevoked", err)
+	}
+}
+
+func TestPairingCodeSingleUseAndServerPinning(t *testing.T) {
+	now := time.Now().UTC()
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	store.now = func() time.Time { return now }
+
+	srv := &Server{
+		Store:    store,
+		Hostname: "clark-mbp",
+		CurrentServer: func(context.Context) (string, error) {
+			return "https://tunneler.example.com", nil
+		},
+		TokenProvider: func(context.Context) (string, string, time.Time, error) {
+			return "https://tunneler.example.com", "tok-1", now.Add(time.Hour), nil
+		},
+		// Non-interactive agent: requires pairing code.
+		Approve: nil,
+	}
+	addr, fp := startTestAgent(t, srv)
+
+	// Without a code, non-interactive agent rejects with CodePairingCodeRequired.
+	_, err := Pair(t.Context(), PairOptions{Address: addr, Name: "box1"})
+	var agentErr *AgentError
+	if !errors.As(err, &agentErr) || agentErr.Code != CodePairingCodeRequired {
+		t.Fatalf("unpaired without code err = %v, want CodePairingCodeRequired", err)
+	}
+
+	// Create a pairing code and wrap it in a PairToken.
+	code, _, codeFP, err := store.CreatePairingCode(t.Context(), "clark-mbp", "gpu-builder", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("CreatePairingCode: %v", err)
+	}
+	if !EqualFingerprint(codeFP, fp) {
+		t.Fatalf("codeFP=%q != serverFP=%q", codeFP, fp)
+	}
+	tokenStr, err := EncodePairToken(addr, codeFP, code)
+	if err != nil {
+		t.Fatalf("EncodePairToken: %v", err)
+	}
+	pt, err := DecodePairToken(tokenStr)
+	if err != nil {
+		t.Fatalf("DecodePairToken: %v", err)
+	}
+
+	// Wrong expected server fingerprint (MITM) aborts before sending the code.
+	_, err = Pair(t.Context(), PairOptions{
+		Address:                   pt.Address,
+		ExpectedServerFingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Code:                      pt.Code,
+	})
+	if err == nil {
+		t.Fatal("expected TLS fingerprint mismatch error")
+	}
+
+	// Valid pairing token succeeds and applies the suggested name.
+	res, err := Pair(t.Context(), PairOptions{
+		Address:                   pt.Address,
+		ExpectedServerFingerprint: pt.ServerFingerprint,
+		Code:                      pt.Code,
+		Hostname:                  "raw-host",
+	})
+	if err != nil {
+		t.Fatalf("Pair with code: %v", err)
+	}
+	peers, err := store.ListPeers(t.Context())
+	if err != nil || len(peers) != 1 || peers[0].Name != "gpu-builder" {
+		t.Fatalf("peers = %+v, %v", peers, err)
+	}
+
+	// Reusing the same code from a second client is rejected.
+	_, err = Pair(t.Context(), PairOptions{
+		Address:                   pt.Address,
+		ExpectedServerFingerprint: pt.ServerFingerprint,
+		Code:                      pt.Code,
+	})
+	if !errors.As(err, &agentErr) || agentErr.Code != CodePairingDenied {
+		t.Fatalf("reused code err = %v, want CodePairingDenied", err)
+	}
+
+	// Expired code is rejected.
+	expCode, _, _, err := store.CreatePairingCode(t.Context(), "clark-mbp", "late", time.Minute)
+	if err != nil {
+		t.Fatalf("CreatePairingCode(expired): %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	_, err = Pair(t.Context(), PairOptions{
+		Address:                   addr,
+		ExpectedServerFingerprint: fp,
+		Code:                      expCode,
+	})
+	if !errors.As(err, &agentErr) || agentErr.Code != CodePairingDenied {
+		t.Fatalf("expired code err = %v, want CodePairingDenied", err)
+	}
+
+	// Pinning rejects a server whose certificate changed.
+	otherStore := NewStore(filepath.Join(t.TempDir(), "other-agent.json"))
+	otherSrv := &Server{
+		Store:         otherStore,
+		Hostname:      "impostor",
+		CurrentServer: srv.CurrentServer,
+		TokenProvider: srv.TokenProvider,
+	}
+	otherAddr, _ := startTestAgent(t, otherSrv)
+	_, err = FetchToken(t.Context(), PeerConfig{
+		Address:           otherAddr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}, "https://tunneler.example.com")
+	if err == nil {
+		t.Fatal("FetchToken accepted a server with a different certificate fingerprint")
+	}
+}
+
+func TestReauthRequiredPropagation(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	needReauth := false
+	srv := &Server{
+		Store:    store,
+		Hostname: "clark-mbp",
+		CurrentServer: func(context.Context) (string, error) {
+			return "https://tunneler.example.com", nil
+		},
+		TokenProvider: func(context.Context) (string, string, time.Time, error) {
+			if needReauth {
+				return "", "", time.Time{}, ErrReauthRequired
+			}
+			return "https://tunneler.example.com", "tok-initial", time.Now().Add(time.Hour), nil
+		},
+		Approve: func(context.Context, ApprovalRequest) (bool, error) { return true, nil },
+	}
+	addr, _ := startTestAgent(t, srv)
+	res, err := Pair(t.Context(), PairOptions{Address: addr, Name: "box"})
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+
+	needReauth = true
+	_, err = FetchToken(t.Context(), PeerConfig{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}, "https://tunneler.example.com")
+	var agentErr *AgentError
+	if !errors.As(err, &agentErr) || agentErr.Code != CodeReauthRequired {
+		t.Fatalf("err = %v, want CodeReauthRequired", err)
+	}
+}
+
+func TestStoreRejectsWorldReadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits do not apply on Windows")
+	}
+	path := filepath.Join(t.TempDir(), "agent.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(path)
+	if _, err := store.ListPeers(t.Context()); err == nil {
+		t.Fatal("expected error reading 0644 agent.json")
+	}
+}
+
+func TestWhoIsNonTailscaleReturnsNil(t *testing.T) {
+	info, err := TailscaleWhoIs(t.Context(), net.JoinHostPort("127.0.0.1", "12345"))
+	if err != nil || info != nil {
+		t.Fatalf("TailscaleWhoIs(loopback) = %+v, %v; want nil, nil", info, err)
+	}
+}
+
+func TestSelectTailscaleIPsPrefersTailscaleOverOrbStack(t *testing.T) {
+	ips := selectTailscaleIPs([]ifaceAddrs{
+		{
+			name:  "utun8", // e.g. OrbStack CGNAT without Tailscale IPv6
+			addrs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+		},
+		{
+			name: "utun10", // real Tailscale interface with ULA IPv6
+			addrs: []netip.Addr{
+				netip.MustParseAddr("100.80.42.42"),
+				netip.MustParseAddr("fd7a:115c:a1e0::ea39:2a2b"),
+			},
+		},
+	})
+	if len(ips) == 0 || ips[0] != netip.MustParseAddr("100.80.42.42") {
+		t.Fatalf("selectTailscaleIPs = %v, want 100.80.42.42 first", ips)
+	}
+}
