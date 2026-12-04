@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -388,5 +389,176 @@ func TestSelectTailscaleIPsPrefersTailscaleOverOrbStack(t *testing.T) {
 	})
 	if len(ips) == 0 || ips[0] != netip.MustParseAddr("100.80.42.42") {
 		t.Fatalf("selectTailscaleIPs = %v, want 100.80.42.42 first", ips)
+	}
+}
+
+func TestParseTailscaleStatusJSON(t *testing.T) {
+	raw := `{
+		"MagicDNSSuffix": "tailffd45.ts.net",
+		"CurrentTailnet": {
+			"MagicDNSSuffix": "tailffd45.ts.net",
+			"MagicDNSEnabled": true
+		},
+		"Self": {
+			"HostName": "H7D66HL2QQ",
+			"DNSName": "marco-macbook-pro.tailffd45.ts.net.",
+			"TailscaleIPs": ["fd7a:115c:a1e0::ea39:2a2b", "100.80.42.42"]
+		}
+	}`
+	info := parseTailscaleStatusJSON([]byte(raw))
+	if info == nil {
+		t.Fatal("parseTailscaleStatusJSON returned nil")
+	}
+	if info.ShortName != "marco-macbook-pro" {
+		t.Errorf("ShortName = %q, want marco-macbook-pro", info.ShortName)
+	}
+	if info.DNSName != "marco-macbook-pro.tailffd45.ts.net" {
+		t.Errorf("DNSName = %q, want marco-macbook-pro.tailffd45.ts.net", info.DNSName)
+	}
+	if !info.MagicDNSEnabled {
+		t.Error("MagicDNSEnabled = false, want true")
+	}
+	if len(info.IPs) != 2 || info.IPs[0] != netip.MustParseAddr("100.80.42.42") {
+		t.Errorf("IPs = %v, want 100.80.42.42 first", info.IPs)
+	}
+
+	// Explicit MagicDNSEnabled=false is preserved.
+	disabledRaw := `{
+		"MagicDNSSuffix": "tailffd45.ts.net",
+		"CurrentTailnet": {"MagicDNSEnabled": false},
+		"Self": {
+			"DNSName": "marco-macbook-pro.tailffd45.ts.net.",
+			"TailscaleIPs": ["100.80.42.42"]
+		}
+	}`
+	disabled := parseTailscaleStatusJSON([]byte(disabledRaw))
+	if disabled == nil || disabled.MagicDNSEnabled {
+		t.Fatalf("disabled = %+v, want MagicDNSEnabled=false", disabled)
+	}
+}
+
+func TestResolveAgentAddress(t *testing.T) {
+	tsMagic := &TailscaleSelfInfo{
+		ShortName:       "marco-macbook-pro",
+		DNSName:         "marco-macbook-pro.tailffd45.ts.net",
+		MagicDNSSuffix:  "tailffd45.ts.net",
+		MagicDNSEnabled: true,
+		IPs: []netip.Addr{
+			netip.MustParseAddr("100.80.42.42"),
+			netip.MustParseAddr("fd7a:115c:a1e0::ea39:2a2b"),
+		},
+	}
+	tsNoMagic := &TailscaleSelfInfo{
+		ShortName:       "marco-macbook-pro",
+		DNSName:         "marco-macbook-pro.tailffd45.ts.net",
+		MagicDNSEnabled: false,
+		IPs:             []netip.Addr{netip.MustParseAddr("100.80.42.42")},
+	}
+
+	cases := []struct {
+		name        string
+		listenAddr  string
+		tsSelf      *TailscaleSelfInfo
+		localHost   string
+		wantDisplay string
+		wantVia     []string
+		wantTS      bool
+	}{
+		{
+			name:        "tailscale default port uses MagicDNS short name",
+			listenAddr:  "100.80.42.42:41920",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "marco-macbook-pro",
+			wantVia:     []string{"marco-macbook-pro"},
+			wantTS:      true,
+		},
+		{
+			name:        "tailscale custom port preserves port",
+			listenAddr:  "100.80.42.42:49999",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "marco-macbook-pro",
+			wantVia:     []string{"marco-macbook-pro:49999"},
+			wantTS:      true,
+		},
+		{
+			name:        "tailscale with MagicDNS disabled uses Tailscale IP",
+			listenAddr:  "100.80.42.42:41920",
+			tsSelf:      tsNoMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "marco-macbook-pro",
+			wantVia:     []string{"100.80.42.42"},
+			wantTS:      true,
+		},
+		{
+			name:        "tailscale without CLI info uses Tailscale IP not local hostname",
+			listenAddr:  "100.80.42.42:41920",
+			tsSelf:      nil,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "H7D66HL2QQ.local",
+			wantVia:     []string{"100.80.42.42"},
+			wantTS:      true,
+		},
+		{
+			name:        "non-matching CGNAT IP does not claim Tailscale hostname",
+			listenAddr:  "100.64.0.1:41920",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "H7D66HL2QQ.local",
+			wantVia:     []string{"100.64.0.1"},
+			wantTS:      false,
+		},
+		{
+			name:        "LAN IP uses bound IP not Tailnet name",
+			listenAddr:  "192.168.1.34:41920",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "H7D66HL2QQ.local",
+			wantVia:     []string{"192.168.1.34"},
+			wantTS:      false,
+		},
+		{
+			name:        "loopback uses bound IP and port",
+			listenAddr:  "127.0.0.1:54321",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "H7D66HL2QQ.local",
+			wantVia:     []string{"127.0.0.1:54321"},
+			wantTS:      false,
+		},
+		{
+			name:        "wildcard shows both Tailnet and local routes",
+			listenAddr:  "0.0.0.0:41920",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "marco-macbook-pro",
+			wantVia:     []string{"marco-macbook-pro", "H7D66HL2QQ.local"},
+			wantTS:      false,
+		},
+		{
+			name:        "explicit MagicDNS hostname",
+			listenAddr:  "marco-macbook-pro:41920",
+			tsSelf:      tsMagic,
+			localHost:   "H7D66HL2QQ.local",
+			wantDisplay: "marco-macbook-pro",
+			wantVia:     []string{"marco-macbook-pro"},
+			wantTS:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveAgentAddress(tc.listenAddr, tc.tsSelf, tc.localHost)
+			if got.DisplayHost != tc.wantDisplay {
+				t.Errorf("DisplayHost = %q, want %q", got.DisplayHost, tc.wantDisplay)
+			}
+			if !slices.Equal(got.Via, tc.wantVia) {
+				t.Errorf("Via = %v, want %v", got.Via, tc.wantVia)
+			}
+			if got.IsTailscale != tc.wantTS {
+				t.Errorf("IsTailscale = %v, want %v", got.IsTailscale, tc.wantTS)
+			}
+		})
 	}
 }
