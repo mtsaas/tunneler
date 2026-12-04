@@ -265,22 +265,26 @@ func TestServerOverrideClearsPeerState(t *testing.T) {
 	testutil.Require(t, other.state.Peer.Address == "" && other.state.IDToken == "", "different TUNNELER_SERVER retained Peer or IDToken")
 }
 
-func TestAuthAgentCLISubcommands(t *testing.T) {
+func TestAuthServeCLISubcommands(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfgDir)
 	t.Setenv("HOME", cfgDir)
 
 	// pair creates a valid pairing token with explicit --address.
-	out, errOut, status := cliAs(t, map[string]string{}, "auth", "agent", "pair", "--address", "100.64.0.10", "--name", "build-01", "-o", "json")
+	out, errOut, status := cliAs(t, map[string]string{}, "auth", "serve", "pair", "--address", "100.64.0.10", "--name", "build-01", "-o", "json")
 	testutil.Require(t, status == 0, "pair failed: status=%d stderr=%q", status, errOut)
 	testutil.Require(t, out != "", "pair produced empty stdout")
 
 	// peers initially empty.
-	out, errOut, status = cliAs(t, map[string]string{}, "auth", "agent", "peers", "-o", "json")
+	out, errOut, status = cliAs(t, map[string]string{}, "auth", "serve", "peers", "-o", "json")
 	testutil.Require(t, status == 0 && out == "[]\n", "peers = (%d, %q, %q)", status, out, errOut)
 
+	// legacy "auth agent" alias continues to work.
+	out, errOut, status = cliAs(t, map[string]string{}, "auth", "agent", "peers", "-o", "json")
+	testutil.Require(t, status == 0 && out == "[]\n", "agent alias peers = (%d, %q, %q)", status, out, errOut)
+
 	// revoke unknown peer fails cleanly.
-	_, _, status = cliAs(t, map[string]string{}, "auth", "agent", "revoke", "nonexistent")
+	_, _, status = cliAs(t, map[string]string{}, "auth", "serve", "revoke", "nonexistent")
 	testutil.Require(t, status != 0, "revoking nonexistent peer should fail")
 }
 

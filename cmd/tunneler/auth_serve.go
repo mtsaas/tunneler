@@ -26,14 +26,15 @@ func agentStatePath() (string, error) {
 	return filepath.Join(dir, "tunneler", "agent.json"), nil
 }
 
-func authAgentCmd() *cobra.Command {
+func authServeCmd() *cobra.Command {
 	var listenAddr string
 	var allowNonTailscale bool
 	var noInteractive bool
 
 	cmd := &cobra.Command{
-		Use:   "agent",
-		Short: "Serve ID tokens to paired machines over Tailscale",
+		Use:     "serve",
+		Aliases: []string{"agent"},
+		Short:   "Serve ID tokens to paired machines over Tailscale",
 		Long: `Serve short-lived ID tokens to paired machines over your Tailnet.
 
 Run this on an enrolled machine that can sign in with your identity provider.
@@ -41,28 +42,28 @@ Unenrolled machines on the same Tailnet can then run "tunneler auth login --via"
 to borrow short-lived ID tokens while keeping your refresh token strictly on
 this machine.
 
-By default the agent listens only on this machine's Tailscale IP and requires
+By default this server listens only on this machine's Tailscale IP and requires
 mutual TLS with pinned Ed25519 keys. First-time peers are approved either
 interactively with a matching verification code or with a one-time pairing
-token from "tunneler auth agent pair".`,
-		Example: `$ tunneler auth agent
-$ tunneler auth agent pair --name build-box-01
-$ tunneler auth agent peers
-$ tunneler auth agent revoke build-box-01`,
+token from "tunneler auth serve pair".`,
+		Example: `$ tunneler auth serve
+$ tunneler auth serve pair --name build-box-01
+$ tunneler auth serve peers
+$ tunneler auth serve revoke build-box-01`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runAuthAgent(cmd.Context(), listenAddr, allowNonTailscale, noInteractive)
+			return runAuthServe(cmd.Context(), listenAddr, allowNonTailscale, noInteractive)
 		},
 	}
 	cmd.Flags().StringVar(&listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
 	cmd.Flags().BoolVar(&allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
-	cmd.Flags().BoolVar(&noInteractive, "no-interactive", false, "disable interactive approval prompts and require codes from \"tunneler auth agent pair\"")
+	cmd.Flags().BoolVar(&noInteractive, "no-interactive", false, "disable interactive approval prompts and require codes from \"tunneler auth serve pair\"")
 
-	cmd.AddCommand(authAgentPairCmd(), authAgentPeersCmd(), authAgentRevokeCmd())
+	cmd.AddCommand(authServePairCmd(), authServePeersCmd(), authServeRevokeCmd())
 	return cmd
 }
 
-func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noInteractive bool) error {
+func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noInteractive bool) error {
 	if listenAddr == "" {
 		var err error
 		listenAddr, err = authpeer.DefaultListenAddr()
@@ -85,7 +86,7 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 		return err
 	}
 	if c.state.Peer.Address != "" {
-		return errors.New("cannot run auth agent using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\"")
+		return errors.New("cannot run \"tunneler auth serve\" using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\"")
 	}
 	loggedIn := false
 	if c.Server != "" {
@@ -204,7 +205,7 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 		"server_fingerprint": fp,
 		"pairing_mode":       mode,
 	}, fmt.Sprintf(
-		"Auth agent listening on %s (%s)\n"+
+		"Serving auth on %s (%s)\n"+
 			"  Coordinator:  %s%s\n"+
 			"  Fingerprint:  %s\n"+
 			"  Pairing:      %s\n\n"+
@@ -273,7 +274,7 @@ func interactiveApprover() func(context.Context, authpeer.ApprovalRequest) (bool
 	}
 }
 
-func authAgentPairCmd() *cobra.Command {
+func authServePairCmd() *cobra.Command {
 	var name string
 	var address string
 	var ttl time.Duration
@@ -282,7 +283,7 @@ func authAgentPairCmd() *cobra.Command {
 		Short: "Create a one-time pairing token",
 		Long: `Create a one-time pairing token for an unenrolled machine.
 
-Works even when "tunneler auth agent" is already running in another terminal or
+Works even when "tunneler auth serve" is already running in another terminal or
 as a background service. The token bundles this machine's Tailscale address,
 pinned certificate fingerprint, and a single-use secret code.`,
 		Args: usage(cobra.NoArgs),
@@ -341,15 +342,15 @@ pinned certificate fingerprint, and a single-use secret code.`,
 		},
 	}
 	cmd.Flags().StringVar(&name, "name", "", "friendly name to assign to the paired machine")
-	cmd.Flags().StringVar(&address, "address", "", fmt.Sprintf("agent address to embed in the token (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
+	cmd.Flags().StringVar(&address, "address", "", fmt.Sprintf("address to embed in the token (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
 	cmd.Flags().DurationVar(&ttl, "ttl", 5*time.Minute, "how long the pairing token remains valid")
 	return cmd
 }
 
-func authAgentPeersCmd() *cobra.Command {
+func authServePeersCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "peers",
-		Short: "List machines paired with this auth agent",
+		Short: "List machines paired with this machine",
 		Args:  usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			storePath, err := agentStatePath()
@@ -396,7 +397,7 @@ func authAgentPeersCmd() *cobra.Command {
 	}
 }
 
-func authAgentRevokeCmd() *cobra.Command {
+func authServeRevokeCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "revoke <id-or-name>",
 		Short: "Revoke a paired machine",

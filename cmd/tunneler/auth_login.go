@@ -37,7 +37,7 @@ Sign in in the browser if your organization requires a managed device; the
 device code flow cannot show the identity provider which device signs in.
 
 On an unenrolled machine, use --via to borrow short-lived ID tokens from an
-enrolled machine on the same Tailnet running "tunneler auth agent". The
+enrolled machine on the same Tailnet running "tunneler auth serve". The
 enrolled machine keeps its refresh token; this machine receives only
 short-lived ID tokens and connects directly to the coordinator.`,
 		Example: `$ tunneler auth login
@@ -86,8 +86,8 @@ $ tunneler auth login --via tpair_1_...`,
 		},
 	}
 	cmd.Flags().BoolVar(&deviceCode, "device-code", false, "sign in with a code in any browser, instead of opening one here")
-	cmd.Flags().StringVar(&via, "via", "", "authenticate via an enrolled machine running \"tunneler auth agent\" (host[:port] or pairing token)")
-	cmd.Flags().StringVar(&code, "code", "", "one-time pairing code from \"tunneler auth agent pair\"")
+	cmd.Flags().StringVar(&via, "via", "", "authenticate via an enrolled machine running \"tunneler auth serve\" (host[:port] or pairing token)")
+	cmd.Flags().StringVar(&code, "code", "", "one-time pairing code from \"tunneler auth serve pair\"")
 	cmd.Flags().StringVar(&name, "name", "", "name for this machine when pairing (defaults to hostname)")
 	return cmd
 }
@@ -171,7 +171,7 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 			}
 		}
 		return &peerError{
-			err:         fmt.Errorf("%w: cannot reach auth peer %s: %w; make sure \"tunneler auth agent\" is running there", errPeerUnavailable, addr, err),
+			err:         fmt.Errorf("%w: cannot reach auth peer %s: %w; make sure \"tunneler auth serve\" is running there", errPeerUnavailable, addr, err),
 			peerCode:    "unreachable",
 			peerHost:    addr,
 			peerAddress: addr,

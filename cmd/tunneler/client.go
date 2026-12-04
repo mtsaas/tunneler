@@ -234,7 +234,7 @@ func (c *client) refreshViaPeer(ctx context.Context, state authState) (string, e
 			}
 		}
 		return "", &peerError{
-			err: fmt.Errorf("%w: cannot reach auth peer %s (%s): %w; make sure \"tunneler auth agent\" is running on %s",
+			err: fmt.Errorf("%w: cannot reach auth peer %s (%s): %w; make sure \"tunneler auth serve\" is running on %s",
 				errPeerUnavailable, peerLabel, peer.Address, err, peerLabel),
 			peerCode:    "unreachable",
 			peerHost:    peerLabel,

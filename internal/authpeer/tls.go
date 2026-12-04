@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-// DefaultPort is the TCP port that "tunneler auth agent" listens on by default.
+// DefaultPort is the TCP port that "tunneler auth serve" listens on by default.
 const DefaultPort = 41920
 
 const (
