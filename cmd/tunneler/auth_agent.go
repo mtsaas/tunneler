@@ -104,7 +104,9 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 		return err
 	}
 	store := authpeer.NewStore(storePath)
-	hostname, _ := os.Hostname()
+	localHostname, _ := os.Hostname()
+	tsSelf := authpeer.TailscaleSelf()
+	addrInfo := authpeer.ResolveAgentAddress(listenAddr, tsSelf, localHostname)
 
 	var approve func(context.Context, authpeer.ApprovalRequest) (bool, error)
 	if !noInteractive && interactive() {
@@ -113,7 +115,7 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 
 	srv := &authpeer.Server{
 		Store:    store,
-		Hostname: hostname,
+		Hostname: addrInfo.DisplayHost,
 		Log:      log,
 		CurrentServer: func(context.Context) (string, error) {
 			fresh, err := loadClient()
@@ -167,13 +169,25 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 	}()
 
 	actualAddr := ln.Addr().String()
+	addrInfo = authpeer.ResolveAgentAddress(actualAddr, tsSelf, localHostname)
 	mode := "pairing-code only"
 	if approve != nil {
 		mode = "interactive approval or pairing code"
 	}
-	viaHint := actualAddr
-	if hostname != "" && strings.HasSuffix(actualAddr, fmt.Sprintf(":%d", authpeer.DefaultPort)) {
-		viaHint = hostname
+	var viaLines strings.Builder
+	for i, v := range addrInfo.Via {
+		if i > 0 {
+			viaLines.WriteByte('\n')
+		}
+		fmt.Fprintf(&viaLines, "    tunneler auth login --via %s", printable(v))
+	}
+	viaPrompt := "On another machine that can reach this address, run:"
+	if addrInfo.IsTailscale {
+		viaPrompt = "On an unenrolled machine on your Tailnet, run:"
+	}
+	primaryVia := ""
+	if len(addrInfo.Via) > 0 {
+		primaryVia = addrInfo.Via[0]
 	}
 	statusNote := ""
 	if !loggedIn {
@@ -182,6 +196,9 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 	result(map[string]any{
 		"event":              "listening",
 		"listen":             actualAddr,
+		"hostname":           addrInfo.DisplayHost,
+		"via":                primaryVia,
+		"via_addresses":      addrInfo.Via,
 		"server":             c.Server,
 		"logged_in":          loggedIn,
 		"server_fingerprint": fp,
@@ -191,10 +208,10 @@ func runAuthAgent(ctx context.Context, listenAddr string, allowNonTailscale, noI
 			"  Coordinator:  %s%s\n"+
 			"  Fingerprint:  %s\n"+
 			"  Pairing:      %s\n\n"+
-			"On an unenrolled machine on your Tailnet, run:\n\n"+
-			"    tunneler auth login --via %s\n\n"+
+			"%s\n\n"+
+			"%s\n\n"+
 			"Press Ctrl-C to stop.",
-		actualAddr, printable(hostname), printable(orDash(c.Server)), statusNote, authpeer.ShortFingerprint(fp), mode, printable(viaHint),
+		actualAddr, printable(addrInfo.DisplayHost), printable(orDash(c.Server)), statusNote, authpeer.ShortFingerprint(fp), mode, viaPrompt, viaLines.String(),
 	))
 
 	err = httpSrv.Serve(ln)
@@ -291,9 +308,10 @@ pinned certificate fingerprint, and a single-use secret code.`,
 			if err != nil {
 				return err
 			}
-			hostname, _ := os.Hostname()
+			localHostname, _ := os.Hostname()
+			addrInfo := authpeer.ResolveAgentAddress(addr, authpeer.TailscaleSelf(), localHostname)
 			store := authpeer.NewStore(storePath)
-			code, expiresAt, fp, err := store.CreatePairingCode(cmd.Context(), hostname, name, ttl)
+			code, expiresAt, fp, err := store.CreatePairingCode(cmd.Context(), addrInfo.DisplayHost, name, ttl)
 			if err != nil {
 				return err
 			}
@@ -301,10 +319,15 @@ pinned certificate fingerprint, and a single-use secret code.`,
 			if err != nil {
 				return err
 			}
+			viaHint := addr
+			if len(addrInfo.Via) > 0 {
+				viaHint = addrInfo.Via[0]
+			}
 			result(map[string]any{
 				"pairing_token":      token,
 				"code":               code,
 				"address":            addr,
+				"via":                viaHint,
 				"server_fingerprint": fp,
 				"expires_at":         expiresAt,
 			}, fmt.Sprintf(
@@ -312,7 +335,7 @@ pinned certificate fingerprint, and a single-use secret code.`,
 					"    tunneler auth login --via %s\n\n"+
 					"Or pass the code separately:\n\n"+
 					"    tunneler auth login --via %s --code %s",
-				expiresAt.Local().Format(time.TimeOnly), token, printable(addr), code,
+				expiresAt.Local().Format(time.TimeOnly), token, printable(viaHint), code,
 			))
 			return nil
 		},
