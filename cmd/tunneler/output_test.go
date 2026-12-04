@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -91,11 +93,18 @@ func TestUntrustedTextIsPrintable(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freePort := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	ln.Close()
+
 	for _, args := range [][]string{
 		{"services", "list"},
 		{"auth", "status"},
-		{"connect", "name=shop"},   // refused by the CLI, which repeats the status
-		{"connect", "name=orders"}, // refused by the coordinator, likewise
+		{"connect", "name=shop"},                       // refused by the CLI, which repeats the status
+		{"connect", "--port", freePort, "name=orders"}, // refused by the coordinator, likewise
 		{"sessions", "list"},
 		{"clusters", "list"},
 		{"version"},
