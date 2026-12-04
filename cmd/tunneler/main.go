@@ -78,7 +78,7 @@ $ tunneler help agents`
 	config, connect := configCmd(), connectCmd()
 	config.GroupID, connect.GroupID = groupCore, groupCore
 	root.AddCommand(
-		group(groupCore, "auth", "Log in and check your access", authLoginCmd(), authStatusCmd()),
+		group(groupCore, "auth", "Log in and check your access", authLoginCmd(), authStatusCmd(), authAgentCmd()),
 		config,
 		connect,
 		shareCmd(),

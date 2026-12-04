@@ -1,0 +1,457 @@
+package authpeer
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+// TrustedPeer is a paired client machine/user allowed to request ID tokens
+// from this auth agent.
+type TrustedPeer struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Fingerprint   string    `json:"fingerprint"`
+	Hostname      string    `json:"hostname,omitempty"`
+	Username      string    `json:"username,omitempty"`
+	TailscaleNode string    `json:"tailscale_node,omitempty"`
+	TailscaleUser string    `json:"tailscale_user,omitempty"`
+	ApprovedAt    time.Time `json:"approved_at"`
+	LastUsedAt    time.Time `json:"last_used_at,omitempty"`
+}
+
+type pairingCodeRecord struct {
+	Hash      string    `json:"hash"`
+	Name      string    `json:"name,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type agentState struct {
+	CertPEM      string              `json:"cert_pem,omitempty"`
+	KeyPEM       string              `json:"key_pem,omitempty"`
+	Peers        []TrustedPeer       `json:"peers,omitempty"`
+	PairingCodes []pairingCodeRecord `json:"pairing_codes,omitempty"`
+}
+
+// Store persists the auth agent's identity keypair, approved peers, and
+// short-lived one-time pairing codes in a private 0600 JSON file coordinated
+// by an OS file lock. Because every read/write uses the lock, separate CLI
+// commands ("pair", "peers", "revoke") take effect immediately on a running
+// "tunneler auth agent".
+type Store struct {
+	path string
+	now  func() time.Time
+}
+
+// NewStore opens (without yet creating) an agent state store at path.
+func NewStore(path string) *Store {
+	return &Store{path: path, now: time.Now}
+}
+
+// Path returns the filesystem path of the store file.
+func (s *Store) Path() string { return s.path }
+
+func (s *Store) currentTime() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// EnsureIdentity loads the agent's persistent Ed25519 identity or generates
+// and saves one if none exists yet.
+func (s *Store) EnsureIdentity(ctx context.Context, commonName string) (tls.Certificate, string, error) {
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	if state.CertPEM != "" && state.KeyPEM != "" {
+		if cert, fp, err := ParseIdentity(state.CertPEM, state.KeyPEM); err == nil {
+			return cert, fp, nil
+		}
+	}
+	if commonName == "" {
+		commonName = "tunneler-auth-agent"
+	}
+	certPEM, keyPEM, err := GenerateIdentity(commonName)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	cert, fp, err := ParseIdentity(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	state.CertPEM, state.KeyPEM = certPEM, keyPEM
+	if err := writeAgentState(s.path, &state); err != nil {
+		return tls.Certificate{}, "", err
+	}
+	return cert, fp, nil
+}
+
+// FindPeer looks up an approved peer by canonical certificate fingerprint.
+func (s *Store) FindPeer(ctx context.Context, fingerprint string) (*TrustedPeer, error) {
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return nil, err
+	}
+	for i := range state.Peers {
+		if EqualFingerprint(state.Peers[i].Fingerprint, fingerprint) {
+			peer := state.Peers[i]
+			return &peer, nil
+		}
+	}
+	return nil, nil
+}
+
+// AddPeer records (or updates) an approved peer keyed by its certificate
+// fingerprint.
+func (s *Store) AddPeer(ctx context.Context, peer TrustedPeer) (TrustedPeer, error) {
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return TrustedPeer{}, err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return TrustedPeer{}, err
+	}
+	if peer.ID == "" {
+		peer.ID = ShortFingerprint(peer.Fingerprint)
+	}
+	if peer.ApprovedAt.IsZero() {
+		peer.ApprovedAt = s.currentTime()
+	}
+	if peer.Name == "" {
+		peer.Name = peer.Hostname
+	}
+	if peer.Name == "" {
+		peer.Name = peer.ID
+	}
+	updated := false
+	for i := range state.Peers {
+		if EqualFingerprint(state.Peers[i].Fingerprint, peer.Fingerprint) {
+			if !state.Peers[i].ApprovedAt.IsZero() {
+				peer.ApprovedAt = state.Peers[i].ApprovedAt
+			}
+			state.Peers[i] = peer
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		state.Peers = append(state.Peers, peer)
+	}
+	if err := writeAgentState(s.path, &state); err != nil {
+		return TrustedPeer{}, err
+	}
+	return peer, nil
+}
+
+// TouchPeer updates LastUsedAt for an approved peer.
+func (s *Store) TouchPeer(ctx context.Context, fingerprint string) error {
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return err
+	}
+	for i := range state.Peers {
+		if EqualFingerprint(state.Peers[i].Fingerprint, fingerprint) {
+			state.Peers[i].LastUsedAt = s.currentTime()
+			return writeAgentState(s.path, &state)
+		}
+	}
+	return nil
+}
+
+// ListPeers returns a snapshot of all currently trusted peers.
+func (s *Store) ListPeers(ctx context.Context) ([]TrustedPeer, error) {
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TrustedPeer, len(state.Peers))
+	copy(out, state.Peers)
+	return out, nil
+}
+
+// RevokePeer removes a trusted peer matching idOrName (exact ID, fingerprint,
+// fingerprint prefix, or exact case-insensitive Name). Returns an error if
+// none or more than one peer matches.
+func (s *Store) RevokePeer(ctx context.Context, idOrName string) (*TrustedPeer, error) {
+	query := strings.TrimSpace(idOrName)
+	if query == "" {
+		return nil, errors.New("peer ID or name is required")
+	}
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return nil, err
+	}
+	var matches []int
+	qLower := strings.ToLower(query)
+	qHex := strings.TrimPrefix(qLower, fingerprintPrefix)
+	for i, p := range state.Peers {
+		fpHex := strings.TrimPrefix(strings.ToLower(p.Fingerprint), fingerprintPrefix)
+		switch {
+		case strings.EqualFold(p.ID, query):
+			matches = append(matches, i)
+		case EqualFingerprint(p.Fingerprint, query):
+			matches = append(matches, i)
+		case len(qHex) >= 6 && strings.HasPrefix(fpHex, qHex):
+			matches = append(matches, i)
+		case strings.EqualFold(p.Name, query):
+			matches = append(matches, i)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no paired peer matches %q", idOrName)
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("more than one paired peer matches %q; specify the peer ID instead", idOrName)
+	}
+	idx := matches[0]
+	removed := state.Peers[idx]
+	state.Peers = slices.Delete(state.Peers, idx, idx+1)
+	if err := writeAgentState(s.path, &state); err != nil {
+		return nil, err
+	}
+	return &removed, nil
+}
+
+// CreatePairingCode generates a single-use pairing secret valid for ttl,
+// persists its SHA-256 hash in the store, and returns the plaintext secret,
+// expiry, and the agent's canonical server certificate fingerprint.
+func (s *Store) CreatePairingCode(ctx context.Context, commonName, suggestedName string, ttl time.Duration) (code string, expiresAt time.Time, serverFP string, err error) {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return "", time.Time{}, "", err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return "", time.Time{}, "", err
+	}
+	if state.CertPEM == "" || state.KeyPEM == "" {
+		if commonName == "" {
+			commonName = "tunneler-auth-agent"
+		}
+		state.CertPEM, state.KeyPEM, err = GenerateIdentity(commonName)
+		if err != nil {
+			return "", time.Time{}, "", err
+		}
+	}
+	_, serverFP, err = ParseIdentity(state.CertPEM, state.KeyPEM)
+	if err != nil {
+		return "", time.Time{}, "", err
+	}
+
+	now := s.currentTime()
+	state.PairingCodes = pruneExpiredCodes(state.PairingCodes, now)
+	code = rand.Text()
+	expiresAt = now.Add(ttl)
+	state.PairingCodes = append(state.PairingCodes, pairingCodeRecord{
+		Hash:      hashSecret(code),
+		Name:      strings.TrimSpace(suggestedName),
+		ExpiresAt: expiresAt,
+	})
+	if err := writeAgentState(s.path, &state); err != nil {
+		return "", time.Time{}, "", err
+	}
+	return code, expiresAt, serverFP, nil
+}
+
+// ConsumePairingCode validates plainCode against unexpired one-time codes in
+// the store and deletes it on match so it cannot be reused.
+func (s *Store) ConsumePairingCode(ctx context.Context, plainCode string) (suggestedName string, ok bool, err error) {
+	plainCode = strings.TrimSpace(plainCode)
+	if plainCode == "" {
+		return "", false, nil
+	}
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return "", false, err
+	}
+	now := s.currentTime()
+	want := hashSecret(plainCode)
+	matched := -1
+	for i, rec := range state.PairingCodes {
+		if now.After(rec.ExpiresAt) {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(want)) == 1 && matched == -1 {
+			matched = i
+			suggestedName = rec.Name
+		}
+	}
+	if matched == -1 {
+		return "", false, nil
+	}
+	state.PairingCodes = slices.Delete(state.PairingCodes, matched, matched+1)
+	state.PairingCodes = pruneExpiredCodes(state.PairingCodes, now)
+	if err := writeAgentState(s.path, &state); err != nil {
+		return "", false, err
+	}
+	return suggestedName, true, nil
+}
+
+func pruneExpiredCodes(codes []pairingCodeRecord, now time.Time) []pairingCodeRecord {
+	var kept []pairingCodeRecord
+	for _, rec := range codes {
+		if !now.After(rec.ExpiresAt) {
+			kept = append(kept, rec)
+		}
+	}
+	return kept
+}
+
+func hashSecret(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func readAgentState(path string) (agentState, error) {
+	var state agentState
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
+	}
+	if err != nil {
+		return state, err
+	}
+	if !info.Mode().IsRegular() {
+		return state, fmt.Errorf("%s: agent state must be a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return state, fmt.Errorf("%s: agent state permissions must be 0600", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return state, err
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return state, fmt.Errorf("%s: %w", path, err)
+	}
+	return state, nil
+}
+
+func writeAgentState(path string, state *agentState) error {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".agent-state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func lockStateFile(ctx context.Context, path string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := path + ".lock"
+	if info, err := os.Lstat(lockPath); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: agent lock must be a regular file", lockPath)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	for {
+		ok, err := tryFileLock(f)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if ok {
+			return func() { f.Close() }, nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}

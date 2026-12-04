@@ -17,6 +17,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
+	"github.com/mtsaas/tunneler/internal/authpeer"
 	"github.com/mtsaas/tunneler/internal/coordinator"
 )
 
@@ -49,7 +50,7 @@ func loadClient() (*client, error) {
 	// For automation, which would rather not write a file first. A login
 	// belongs to the server it was made with, so it is not carried over.
 	if server := strings.TrimRight(os.Getenv("TUNNELER_SERVER"), "/"); server != "" && server != c.state.Server {
-		c.state.Server, c.state.IDToken, c.state.RefreshToken = server, "", ""
+		c.state.Server, c.state.IDToken, c.state.RefreshToken, c.state.Peer = server, "", "", authPeerState{}
 	}
 	return c, nil
 }
@@ -96,8 +97,20 @@ func oauth(ctx context.Context, issuer, clientID string) (*oauth2.Config, error)
 // an identity provider other than the one that the login was made with.
 var errProviderChanged = errors.New("the coordinator's identity provider has changed")
 
+const (
+	localTokenRefreshWindow = time.Minute
+	peerTokenRefreshWindow  = 5 * time.Minute
+	peerTokenHardFloor      = time.Minute
+)
+
 // token returns a current ID token, refreshing and saving it if necessary.
 func (c *client) token(ctx context.Context) (string, error) {
+	return c.tokenWithMinValidity(ctx, localTokenRefreshWindow)
+}
+
+// tokenWithMinValidity returns an ID token with at least minValidity remaining
+// when possible, refreshing from Entra or a configured auth peer as needed.
+func (c *client) tokenWithMinValidity(ctx context.Context, minValidity time.Duration) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	unlock, err := lockAuthState(ctx, c.path)
@@ -113,7 +126,26 @@ func (c *client) token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("%w: the saved coordinator or login changed; restart this command", errNotLoggedIn)
 	}
 	c.state, c.saved = state, state
-	if time.Until(jwtExpiry(c.state.IDToken)) > time.Minute {
+	remaining := time.Until(jwtExpiry(c.state.IDToken))
+	if c.state.Peer.Address != "" {
+		window := max(minValidity, peerTokenRefreshWindow)
+		if remaining > window {
+			return c.state.IDToken, nil
+		}
+		tok, err := c.refreshViaPeer(ctx, state)
+		if err == nil {
+			return tok, nil
+		}
+		// If the peer is briefly unreachable or waiting on MFA while the cached
+		// token is still comfortably valid, keep using it rather than failing early.
+		if remaining > peerTokenHardFloor && ctx.Err() == nil {
+			log.Warn("Could not renew token from auth peer; continuing with cached token",
+				"peer", c.state.Peer.Address, "expires_at", jwtExpiry(c.state.IDToken), "err", err)
+			return c.state.IDToken, nil
+		}
+		return "", err
+	}
+	if remaining > minValidity {
 		return c.state.IDToken, nil
 	}
 	if c.state.RefreshToken == "" {
@@ -160,6 +192,74 @@ func (c *client) token(ctx context.Context) (string, error) {
 	return state.IDToken, nil
 }
 
+// refreshViaPeer fetches a fresh short-lived ID token from the enrolled
+// machine's auth agent. Must be called while holding c.mu and the state lock.
+func (c *client) refreshViaPeer(ctx context.Context, state authState) (string, error) {
+	peer := state.Peer
+	peerLabel := peer.AgentHost
+	if peerLabel == "" {
+		peerLabel = peer.Address
+	}
+	log.Debug("ID token expired or about to; requesting renewal from auth peer", "peer", peer.Address, "expired_at", jwtExpiry(state.IDToken))
+	resp, err := authpeer.FetchToken(ctx, authpeer.PeerConfig{
+		Address:           peer.Address,
+		ServerFingerprint: peer.ServerFingerprint,
+		ClientCertPEM:     peer.ClientCertPEM,
+		ClientKeyPEM:      peer.ClientKeyPEM,
+	}, c.Server)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var agentErr *authpeer.AgentError
+		if errors.As(err, &agentErr) {
+			host := agentErr.AgentHost
+			if host == "" {
+				host = peerLabel
+			}
+			switch agentErr.Code {
+			case authpeer.CodeReauthRequired, authpeer.CodePeerRevoked, authpeer.CodeServerMismatch:
+				return "", &peerError{
+					err:         fmt.Errorf("%w: %w: %s", errNotLoggedIn, errPeerAuth, agentErr.Message),
+					peerCode:    agentErr.Code,
+					peerHost:    host,
+					peerAddress: peer.Address,
+				}
+			}
+			return "", &peerError{
+				err:         fmt.Errorf("%w: auth peer %s rejected token renewal: %s", errPeerUnavailable, host, agentErr.Message),
+				peerCode:    agentErr.Code,
+				peerHost:    host,
+				peerAddress: peer.Address,
+			}
+		}
+		return "", &peerError{
+			err: fmt.Errorf("%w: cannot reach auth peer %s (%s): %w; make sure \"tunneler auth agent\" is running on %s",
+				errPeerUnavailable, peerLabel, peer.Address, err, peerLabel),
+			peerCode:    "unreachable",
+			peerHost:    peerLabel,
+			peerAddress: peer.Address,
+		}
+	}
+	if resp.IDToken == "" {
+		return "", &peerError{
+			err:         fmt.Errorf("%w: auth peer %s returned no ID token", errPeerUnavailable, peerLabel),
+			peerCode:    "empty_token",
+			peerHost:    peerLabel,
+			peerAddress: peer.Address,
+		}
+	}
+	state.IDToken = resp.IDToken
+	if resp.AgentHost != "" {
+		state.Peer.AgentHost = resp.AgentHost
+	}
+	if err := writeAuthState(c.path, &state); err != nil {
+		return "", err
+	}
+	c.state, c.saved = state, state
+	return state.IDToken, nil
+}
+
 // jwtExpiry returns the exp claim of a JWT, or the zero time if there is
 // none. The token is not verified; that is the coordinator's job.
 func jwtExpiry(token string) time.Time {
@@ -193,7 +293,7 @@ func authed(ctx context.Context) (*client, error) {
 		return nil, errors.New("no coordinator configured; run: tunneler config --server URL")
 	}
 	_, err = c.token(ctx)
-	if !errors.Is(err, errNotLoggedIn) || !interactive() {
+	if !errors.Is(err, errNotLoggedIn) || errors.Is(err, errPeerAuth) || !interactive() {
 		return c, err
 	}
 	// The identity provider's reason, such as a sign-in frequency policy,

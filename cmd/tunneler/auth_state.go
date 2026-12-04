@@ -14,16 +14,25 @@ import (
 	"golang.org/x/oauth2"
 )
 
+type authPeerState struct {
+	Address           string `json:"address,omitempty"`
+	ServerFingerprint string `json:"server_fingerprint,omitempty"`
+	AgentHost         string `json:"agent_host,omitempty"`
+	ClientCertPEM     string `json:"client_cert_pem,omitempty"`
+	ClientKeyPEM      string `json:"client_key_pem,omitempty"`
+}
+
 type authState struct {
 	Server string `json:"server"`
 	// Refresh credentials stay bound to the provider and app registration
 	// that issued them, even if the coordinator changes its auth config.
-	Issuer       string `json:"issuer,omitempty"`
-	ClientID     string `json:"client_id,omitempty"`
-	IDToken      string `json:"id_token,omitempty"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	Revision     string `json:"revision,omitempty"`
-	Generation   string `json:"auth_generation,omitempty"`
+	Issuer       string        `json:"issuer,omitempty"`
+	ClientID     string        `json:"client_id,omitempty"`
+	IDToken      string        `json:"id_token,omitempty"`
+	RefreshToken string        `json:"refresh_token,omitempty"`
+	Peer         authPeerState `json:"peer,omitzero"`
+	Revision     string        `json:"revision,omitempty"`
+	Generation   string        `json:"auth_generation,omitempty"`
 }
 
 func readAuthState(path string) (authState, error) {
@@ -158,6 +167,38 @@ func (c *client) storeLogin(ctx context.Context, tok *oauth2.Token, issuer, clie
 		return err
 	}
 	c.state, c.saved, c.generation = state, state, state.Generation
+	return nil
+}
+
+// storePeerLogin persists a login delegated through an enrolled machine's auth
+// agent. Only the short-lived ID token and pinned peer material are stored;
+// no refresh token ever reaches this machine.
+func (c *client) storePeerLogin(ctx context.Context, server, idToken string, peer authPeerState) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	unlock, err := lockAuthState(ctx, c.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, err := readAuthState(c.path)
+	if err != nil {
+		return err
+	}
+	if current != c.saved {
+		return fmt.Errorf("%w: saved login changed during sign-in; run: tunneler auth login --via %s", errNotLoggedIn, peer.Address)
+	}
+	state := authState{
+		Server:     server,
+		IDToken:    idToken,
+		Peer:       peer,
+		Generation: rand.Text(),
+	}
+	if err := writeAuthState(c.path, &state); err != nil {
+		return err
+	}
+	c.state, c.saved, c.generation = state, state, state.Generation
+	c.Server = server
 	return nil
 }
 
