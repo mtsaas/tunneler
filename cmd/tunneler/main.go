@@ -81,6 +81,8 @@ $ tunneler help agents`
 		group(groupCore, "auth", "Log in and check your access", authLoginCmd(), authStatusCmd(), authServeCmd()),
 		config,
 		connect,
+		serveCmd(),
+		mcpCmd(),
 		shareCmd(),
 		group(groupCore, "services", "List services you can reach", servicesListCmd()),
 		group(groupCore, "sessions", "List and revoke sessions", sessionsListCmd(), sessionsRevokeCmd()),

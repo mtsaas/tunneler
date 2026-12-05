@@ -562,3 +562,72 @@ func TestResolveAgentAddress(t *testing.T) {
 		})
 	}
 }
+
+func TestDisableAuthMode(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	mcpCalled := false
+	srv := &Server{
+		Store:       store,
+		Hostname:    "mcp-only-box",
+		DisableAuth: true,
+		MCPHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p := PeerFromContext(r.Context()); p == nil {
+				t.Error("expected TrustedPeer in context")
+			}
+			mcpCalled = true
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	addr, fp := startTestAgent(t, srv)
+
+	code, _, _, err := store.CreatePairingCode(t.Context(), "mcp-only-box", "studio", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("CreatePairingCode: %v", err)
+	}
+
+	res, err := Pair(t.Context(), PairOptions{
+		Address:                   addr,
+		ExpectedServerFingerprint: fp,
+		Code:                      code,
+		Name:                      "studio",
+		Hostname:                  "studio",
+	})
+	if err != nil {
+		t.Fatalf("Pair with DisableAuth: %v", err)
+	}
+	if !res.Response.AuthDisabled {
+		t.Fatal("expected AuthDisabled=true in PairResponse")
+	}
+	if res.Response.IDToken != "" || res.Response.Server != "" {
+		t.Fatalf("expected empty token/server, got server=%q token=%q", res.Response.Server, res.Response.IDToken)
+	}
+
+	peerCfg := PeerConfig{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}
+
+	// Token requests must be rejected with CodeAuthDisabled.
+	_, err = FetchToken(t.Context(), peerCfg, "")
+	var ae *AgentError
+	if !errors.As(err, &ae) || ae.Code != CodeAuthDisabled {
+		t.Fatalf("FetchToken err = %v, want AgentError(%q)", err, CodeAuthDisabled)
+	}
+
+	// Paired peer can still reach /v1/mcp/ endpoints.
+	tr, dialAddr, err := NewPeerTransport(peerCfg)
+	if err != nil {
+		t.Fatalf("NewPeerTransport: %v", err)
+	}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	resp, err := client.Get("https://" + dialAddr + "/v1/mcp/servers")
+	if err != nil {
+		t.Fatalf("GET /v1/mcp/servers: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !mcpCalled {
+		t.Fatalf("MCP request status=%d called=%v, want 200/true", resp.StatusCode, mcpCalled)
+	}
+}

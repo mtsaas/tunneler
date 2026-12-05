@@ -28,6 +28,10 @@ const (
 	CodeServerMismatch      = "server_mismatch"
 	CodeBusy                = "busy"
 	CodeBadRequest          = "bad_request"
+	CodeAuthDisabled        = "auth_disabled"
+	CodeMCPNotFound         = "mcp_not_found"
+	CodeMCPAuthRequired     = "mcp_auth_required"
+	CodeMCPUnavailable      = "mcp_unavailable"
 )
 
 // ErrReauthRequired should be returned (or wrapped) by a Server's TokenProvider
@@ -48,12 +52,13 @@ type PairRequest struct {
 // PairResponse is returned when pairing succeeds and carries the initial
 // short-lived ID token along with the coordinator URL and pinned fingerprint.
 type PairResponse struct {
-	Server            string    `json:"server"`
-	IDToken           string    `json:"id_token"`
-	ExpiresAt         time.Time `json:"expires_at"`
+	Server            string    `json:"server,omitempty"`
+	IDToken           string    `json:"id_token,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
 	AgentHost         string    `json:"agent_host"`
 	ServerFingerprint string    `json:"server_fingerprint"`
 	PeerID            string    `json:"peer_id"`
+	AuthDisabled      bool      `json:"auth_disabled,omitempty"`
 }
 
 // TokenRequest is sent by a paired peer whenever its cached ID token needs

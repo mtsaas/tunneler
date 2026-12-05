@@ -82,6 +82,7 @@ func (e *peerError) Unwrap() error { return e.err }
 func classify(err error) (code string, status int) {
 	var apiErr *api.Error
 	var exit *exec.ExitError
+	var pe *peerError
 	switch {
 	case errors.As(err, &exit): // a command run by "connect --" reports for itself
 		return "command_failed", exit.ExitCode()
@@ -91,6 +92,12 @@ func classify(err error) (code string, status int) {
 		return "not_logged_in", exitNotLoggedIn
 	case errors.Is(err, errPeerUnavailable):
 		return "peer_unavailable", exitUnavailable
+	case errors.As(err, &pe) && pe.peerCode == "mcp_not_found":
+		return "mcp_not_found", exitDenied
+	case errors.As(err, &pe) && pe.peerCode == "mcp_auth_required":
+		return "mcp_auth_required", exitNotLoggedIn
+	case errors.As(err, &pe) && pe.peerCode == "mcp_unavailable":
+		return "mcp_unavailable", exitUnavailable
 	case errors.As(err, new(shareError)):
 		var shareErr shareError
 		errors.As(err, &shareErr)
