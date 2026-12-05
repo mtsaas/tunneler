@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
@@ -16,6 +17,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
+	"github.com/mtsaas/tunneler/internal/mcpgateway"
+	"github.com/mtsaas/tunneler/internal/service"
 )
 
 func agentStatePath() (string, error) {
@@ -26,44 +29,124 @@ func agentStatePath() (string, error) {
 	return filepath.Join(dir, "tunneler", "agent.json"), nil
 }
 
+func mcpConfigPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "mcp.json"), nil
+}
+
+func mcpTokenPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "mcp-tokens.json"), nil
+}
+
+type serveOptions struct {
+	listenAddr        string
+	allowNonTailscale bool
+	noInteractive     bool
+	noAuth            bool
+	noMCP             bool
+	logFile           string
+	verbose           bool
+}
+
+func serveCmd() *cobra.Command {
+	return newServeCmd(false)
+}
+
 func authServeCmd() *cobra.Command {
-	var listenAddr string
-	var allowNonTailscale bool
-	var noInteractive bool
+	return newServeCmd(true)
+}
+
+func newServeCmd(asAuthSubcommand bool) *cobra.Command {
+	var opts serveOptions
 
 	cmd := &cobra.Command{
-		Use:     "serve",
-		Aliases: []string{"agent"},
-		Short:   "Serve ID tokens to paired machines over Tailscale",
-		Long: `Serve short-lived ID tokens to paired machines over your Tailnet.
+		Use:   "serve",
+		Short: "Serve tokens and MCP servers over Tailscale",
+		Long: `Serve short-lived ID tokens and configured MCP servers to paired machines over your Tailnet.
 
-Run this on an enrolled machine that can sign in with your identity provider.
-Unenrolled machines on the same Tailnet can then run "tunneler auth login --via"
-to borrow short-lived ID tokens while keeping your refresh token strictly on
-this machine.
+Run this on an enrolled machine that can sign in with your identity provider
+and access your MCP servers. Unenrolled machines on the same Tailnet can then
+run "tunneler auth login --via" to borrow short-lived ID tokens and use every
+MCP server configured on this machine ("tunneler mcp sync" or "tunneler mcp proxy").
+
+To keep it running automatically in the background across logins and reboots,
+install it as a user service with "tunneler serve install" and pair machines
+using one-time tokens from "tunneler serve pair".
 
 By default this server listens only on this machine's Tailscale IP and requires
 mutual TLS with pinned Ed25519 keys. First-time peers are approved either
 interactively with a matching verification code or with a one-time pairing
-token from "tunneler auth serve pair".`,
-		Example: `$ tunneler auth serve
-$ tunneler auth serve pair --name build-box-01
-$ tunneler auth serve peers
-$ tunneler auth serve revoke build-box-01`,
+token from "tunneler serve pair".`,
+		Example: `$ tunneler serve
+$ tunneler serve install
+$ tunneler serve pair --name mac-studio
+$ tunneler serve status
+$ tunneler serve peers
+$ tunneler serve revoke mac-studio`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runAuthServe(cmd.Context(), listenAddr, allowNonTailscale, noInteractive)
+			opts.verbose, _ = cmd.Flags().GetBool("verbose")
+			return runServe(cmd.Context(), opts)
 		},
 	}
-	cmd.Flags().StringVar(&listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
-	cmd.Flags().BoolVar(&allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
-	cmd.Flags().BoolVar(&noInteractive, "no-interactive", false, "disable interactive approval prompts and require codes from \"tunneler auth serve pair\"")
+	if asAuthSubcommand {
+		cmd.Aliases = []string{"agent"}
+	} else {
+		cmd.GroupID = groupCore
+	}
 
-	cmd.AddCommand(authServePairCmd(), authServePeersCmd(), authServeRevokeCmd())
+	cmd.Flags().StringVar(&opts.listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
+	cmd.Flags().BoolVar(&opts.allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
+	cmd.Flags().BoolVar(&opts.noInteractive, "no-interactive", false, "disable interactive approval prompts and require codes from \"tunneler serve pair\"")
+	cmd.Flags().BoolVar(&opts.noAuth, "no-auth", false, "disable ID token serving (serve MCP servers only)")
+	cmd.Flags().BoolVar(&opts.noMCP, "no-mcp", false, "disable MCP server gateway (serve ID tokens only)")
+	cmd.Flags().StringVar(&opts.logFile, "log-file", "", "append server output and logs to this file")
+
+	cmd.AddCommand(
+		servePairCmd(),
+		servePeersCmd(),
+		serveRevokeCmd(),
+		serveInstallCmd(),
+		serveUninstallCmd(),
+		serveStatusCmd(),
+		serveRestartCmd(),
+		serveLogsCmd(),
+	)
 	return cmd
 }
 
-func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noInteractive bool) error {
+func runServe(ctx context.Context, opts serveOptions) (retErr error) {
+	if opts.noAuth && opts.noMCP {
+		return usageError{errors.New("--no-auth and --no-mcp cannot be used together")}
+	}
+	if opts.logFile != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.logFile), 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(opts.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		origStdout, origStderr, origLog := os.Stdout, os.Stderr, log
+		os.Stdout, os.Stderr = f, f
+		log = newLogger(false, opts.verbose)
+		defer func() {
+			if retErr != nil {
+				log.Error("tunneler serve exited", "err", retErr)
+			}
+			os.Stdout, os.Stderr, log = origStdout, origStderr, origLog
+			_ = f.Close()
+		}()
+	}
+
+	listenAddr := opts.listenAddr
 	if listenAddr == "" {
 		var err error
 		listenAddr, err = authpeer.DefaultListenAddr()
@@ -77,27 +160,31 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 			return usageError{err}
 		}
 	}
-	if err := authpeer.ValidateListenAddr(listenAddr, allowNonTailscale); err != nil {
+	if err := authpeer.ValidateListenAddr(listenAddr, opts.allowNonTailscale); err != nil {
 		return usageError{err}
 	}
 
-	c, err := loadClient()
-	if err != nil {
-		return err
-	}
-	if c.state.Peer.Address != "" {
-		return errors.New("cannot run \"tunneler auth serve\" using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\"")
-	}
+	var coordServer string
 	loggedIn := false
-	if c.Server != "" {
-		if _, err := c.tokenWithMinValidity(ctx, peerTokenRefreshWindow); err == nil {
-			loggedIn = true
-		} else if errors.Is(err, errNotLoggedIn) && !noInteractive && interactive() {
-			if c, err = authed(ctx); err != nil {
-				return err
-			}
-			loggedIn = true
+	if !opts.noAuth {
+		c, err := loadClient()
+		if err != nil {
+			return err
 		}
+		if c.state.Peer.Address != "" {
+			return errors.New("cannot serve auth tokens using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\" or pass --no-auth")
+		}
+		if c.Server != "" {
+			if _, err := c.tokenWithMinValidity(ctx, peerTokenRefreshWindow); err == nil {
+				loggedIn = true
+			} else if errors.Is(err, errNotLoggedIn) && !opts.noInteractive && interactive() {
+				if c, err = authed(ctx); err != nil {
+					return err
+				}
+				loggedIn = true
+			}
+		}
+		coordServer = c.Server
 	}
 
 	storePath, err := agentStatePath()
@@ -105,20 +192,54 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 		return err
 	}
 	store := authpeer.NewStore(storePath)
+
 	localHostname, _ := os.Hostname()
 	tsSelf := authpeer.TailscaleSelf()
 	addrInfo := authpeer.ResolveAgentAddress(listenAddr, tsSelf, localHostname)
 
+	var mcpCfgStore *mcpgateway.ConfigStore
+	var mcpGW *mcpgateway.Gateway
+	if !opts.noMCP {
+		mcpCfgPath, err := mcpConfigPath()
+		if err != nil {
+			return err
+		}
+		mcpTokPath, err := mcpTokenPath()
+		if err != nil {
+			return err
+		}
+		mcpCfgStore = mcpgateway.NewConfigStore(mcpCfgPath)
+		mcpOAuth := mcpgateway.NewOAuthManager(mcpgateway.NewTokenStore(mcpTokPath))
+		mcpGW = &mcpgateway.Gateway{
+			ConfigStore: mcpCfgStore,
+			OAuth:       mcpOAuth,
+			Hostname:    addrInfo.DisplayHost,
+			Log:         log,
+			IsPeerValid: func(checkCtx context.Context, fp string) bool {
+				p, err := store.FindPeer(checkCtx, fp)
+				return err == nil && p != nil
+			},
+		}
+		defer mcpGW.Close()
+	}
+
 	var approve func(context.Context, authpeer.ApprovalRequest) (bool, error)
-	if !noInteractive && interactive() {
+	if !opts.noInteractive && interactive() {
 		approve = interactiveApprover()
 	}
 
 	srv := &authpeer.Server{
-		Store:    store,
-		Hostname: addrInfo.DisplayHost,
-		Log:      log,
-		CurrentServer: func(context.Context) (string, error) {
+		Store:       store,
+		Hostname:    addrInfo.DisplayHost,
+		Log:         log,
+		DisableAuth: opts.noAuth,
+		Approve:     approve,
+	}
+	if mcpGW != nil {
+		srv.MCPHandler = mcpGW
+	}
+	if !opts.noAuth {
+		srv.CurrentServer = func(context.Context) (string, error) {
 			fresh, err := loadClient()
 			if err != nil {
 				return "", err
@@ -127,8 +248,8 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 				return "", nil
 			}
 			return fresh.Server, nil
-		},
-		TokenProvider: func(reqCtx context.Context) (string, string, time.Time, error) {
+		}
+		srv.TokenProvider = func(reqCtx context.Context) (string, string, time.Time, error) {
 			fresh, err := loadClient()
 			if err != nil {
 				return "", "", time.Time{}, err
@@ -144,8 +265,7 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 				return "", "", time.Time{}, err
 			}
 			return fresh.Server, tok, jwtExpiry(tok), nil
-		},
-		Approve: approve,
+		}
 	}
 
 	tlsCfg, fp, err := srv.TLSConfig(ctx)
@@ -164,6 +284,9 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 	}
 	go func() {
 		<-ctx.Done()
+		if mcpGW != nil {
+			mcpGW.Close()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
@@ -171,6 +294,26 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 
 	actualAddr := ln.Addr().String()
 	addrInfo = authpeer.ResolveAgentAddress(actualAddr, tsSelf, localHostname)
+	if mcpGW != nil {
+		mcpGW.Hostname = addrInfo.DisplayHost
+	}
+
+	mcpNames := []string{}
+	mcpSummary := "disabled (--no-mcp)"
+	if mcpGW != nil && mcpCfgStore != nil {
+		mcpCfg, _ := mcpCfgStore.Load(ctx)
+		mcpCatalog := mcpGW.CatalogFromConfig(ctx, mcpCfg)
+		mcpNames = make([]string, 0, len(mcpCatalog))
+		for _, s := range mcpCatalog {
+			mcpNames = append(mcpNames, s.Name)
+		}
+		if len(mcpNames) == 0 {
+			mcpSummary = `none (add with "tunneler mcp import" or "tunneler mcp add")`
+		} else {
+			mcpSummary = fmt.Sprintf("%d configured (%s)", len(mcpNames), printable(strings.Join(mcpNames, ", ")))
+		}
+	}
+
 	mode := "pairing-code only"
 	if approve != nil {
 		mode = "interactive approval or pairing code"
@@ -190,30 +333,48 @@ func runAuthServe(ctx context.Context, listenAddr string, allowNonTailscale, noI
 	if len(addrInfo.Via) > 0 {
 		primaryVia = addrInfo.Via[0]
 	}
-	statusNote := ""
-	if !loggedIn {
-		statusNote = "\n  Login:        not logged in yet (run \"tunneler auth login\" in another terminal)"
+
+	heading := "Serving auth & MCP"
+	switch {
+	case opts.noAuth:
+		heading = "Serving MCP"
+	case opts.noMCP:
+		heading = "Serving auth"
 	}
+
+	var details strings.Builder
+	fmt.Fprintf(&details, "%s on %s (%s)\n", heading, actualAddr, printable(addrInfo.DisplayHost))
+	if !opts.noAuth {
+		fmt.Fprintf(&details, "  Coordinator:  %s\n", printable(orDash(coordServer)))
+		if !loggedIn {
+			details.WriteString("  Login:        not logged in yet (run \"tunneler auth login\" in another terminal)\n")
+		}
+	}
+	if !opts.noMCP {
+		fmt.Fprintf(&details, "  MCP servers:  %s\n", mcpSummary)
+	}
+	fmt.Fprintf(&details, "  Fingerprint:  %s\n", authpeer.ShortFingerprint(fp))
+	fmt.Fprintf(&details, "  Pairing:      %s\n\n", mode)
+	fmt.Fprintf(&details, "%s\n\n%s\n", viaPrompt, viaLines.String())
+	if !opts.noMCP {
+		details.WriteString("\nThen run \"tunneler mcp sync\" (or \"tunneler mcp proxy\") on that machine.\n")
+	}
+	details.WriteString("\nPress Ctrl-C to stop.")
+
 	result(map[string]any{
 		"event":              "listening",
 		"listen":             actualAddr,
 		"hostname":           addrInfo.DisplayHost,
 		"via":                primaryVia,
 		"via_addresses":      addrInfo.Via,
-		"server":             c.Server,
+		"server":             coordServer,
 		"logged_in":          loggedIn,
+		"auth_enabled":       !opts.noAuth,
+		"mcp_enabled":        !opts.noMCP,
 		"server_fingerprint": fp,
 		"pairing_mode":       mode,
-	}, fmt.Sprintf(
-		"Serving auth on %s (%s)\n"+
-			"  Coordinator:  %s%s\n"+
-			"  Fingerprint:  %s\n"+
-			"  Pairing:      %s\n\n"+
-			"%s\n\n"+
-			"%s\n\n"+
-			"Press Ctrl-C to stop.",
-		actualAddr, printable(addrInfo.DisplayHost), printable(orDash(c.Server)), statusNote, authpeer.ShortFingerprint(fp), mode, viaPrompt, viaLines.String(),
-	))
+		"mcp_servers":        mcpNames,
+	}, details.String())
 
 	err = httpSrv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
@@ -248,7 +409,7 @@ func interactiveApprover() func(context.Context, authpeer.ApprovalRequest) (bool
 			}
 			details = append(details, ts)
 		}
-		fmt.Fprintf(os.Stderr, "\nPairing request from %q (%s)\n  Verification code: %s\nApprove this machine to use your tunneler login? [y/N]: ",
+		fmt.Fprintf(os.Stderr, "\nPairing request from %q (%s)\n  Verification code: %s\nApprove this machine to pair with this tunneler server? [y/N]: ",
 			printable(name), printable(strings.Join(details, ", ")), req.SASCode)
 
 		type answer struct {
@@ -274,7 +435,7 @@ func interactiveApprover() func(context.Context, authpeer.ApprovalRequest) (bool
 	}
 }
 
-func authServePairCmd() *cobra.Command {
+func servePairCmd() *cobra.Command {
 	var name string
 	var address string
 	var ttl time.Duration
@@ -283,7 +444,7 @@ func authServePairCmd() *cobra.Command {
 		Short: "Create a one-time pairing token",
 		Long: `Create a one-time pairing token for an unenrolled machine.
 
-Works even when "tunneler auth serve" is already running in another terminal or
+Works even when "tunneler serve" is already running in another terminal or
 as a background service. The token bundles this machine's Tailscale address,
 pinned certificate fingerprint, and a single-use secret code.`,
 		Args: usage(cobra.NoArgs),
@@ -347,7 +508,7 @@ pinned certificate fingerprint, and a single-use secret code.`,
 	return cmd
 }
 
-func authServePeersCmd() *cobra.Command {
+func servePeersCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "peers",
 		Short: "List machines paired with this machine",
@@ -397,7 +558,7 @@ func authServePeersCmd() *cobra.Command {
 	}
 }
 
-func authServeRevokeCmd() *cobra.Command {
+func serveRevokeCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "revoke <id-or-name>",
 		Short: "Revoke a paired machine",
@@ -414,10 +575,298 @@ func authServeRevokeCmd() *cobra.Command {
 			result(map[string]any{
 				"event": "revoked",
 				"peer":  removed,
-			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens.", printable(removed.Name), printable(removed.ID)))
+			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens or access MCP servers.", printable(removed.Name), printable(removed.ID)))
 			return nil
 		},
 	}
+}
+
+func serveInstallCmd() *cobra.Command {
+	var listenAddr string
+	var allowNonTailscale bool
+	var noAuth bool
+	var noMCP bool
+	var binaryPath string
+
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install and start background service",
+		Long: `Install "tunneler serve" as an always-on user background service.
+
+On macOS this installs a launchd LaunchAgent under ~/Library/LaunchAgents/
+and starts it immediately. On Linux it installs and enables a systemd --user
+service under ~/.config/systemd/user/. On Windows it registers a per-user
+Task Scheduler logon task (no administrator rights required) running headlessly
+with logs in %LOCALAPPDATA%\tunneler\serve.log.
+
+The background service runs non-interactively ("--no-interactive") and inherits
+your current PATH so stdio MCP servers (npx, uvx, Homebrew tools, etc.) work
+just like in your shell. Pair new machines anytime with "tunneler serve pair".`,
+		Example: `$ tunneler serve install
+$ tunneler serve install --no-auth
+$ tunneler serve install --listen 100.64.0.10:41920`,
+		Args: usage(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if noAuth && noMCP {
+				return usageError{errors.New("--no-auth and --no-mcp cannot be used together")}
+			}
+			if listenAddr != "" {
+				var err error
+				listenAddr, err = authpeer.NormalizeAddress(listenAddr)
+				if err != nil {
+					return usageError{err}
+				}
+				if err := authpeer.ValidateListenAddr(listenAddr, allowNonTailscale); err != nil {
+					return usageError{err}
+				}
+			}
+			if !noAuth {
+				c, err := loadClient()
+				if err != nil {
+					return err
+				}
+				if c.state.Peer.Address != "" {
+					return errors.New("cannot install auth server using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\" or pass --no-auth")
+				}
+			}
+
+			bin, err := resolveServiceBinary(binaryPath)
+			if err != nil {
+				return err
+			}
+
+			args := []string{"serve", "--no-interactive"}
+			if listenAddr != "" {
+				args = append(args, "--listen", listenAddr)
+			}
+			if allowNonTailscale {
+				args = append(args, "--allow-non-tailscale")
+			}
+			if noAuth {
+				args = append(args, "--no-auth")
+			}
+			if noMCP {
+				args = append(args, "--no-mcp")
+			}
+
+			env := captureServiceEnv()
+			st, err := service.Install(cmd.Context(), service.Spec{
+				BinaryPath: bin,
+				Args:       args,
+				Env:        env,
+			})
+			if err != nil {
+				return err
+			}
+
+			stateText := st.State
+			if st.Running && st.PID > 0 {
+				stateText = fmt.Sprintf("running (pid %d)", st.PID)
+			}
+			result(map[string]any{
+				"event":  "service_installed",
+				"status": st,
+				"args":   args,
+				"auth":   !noAuth,
+				"mcp":    !noMCP,
+			}, fmt.Sprintf(
+				"Installed and started tunneler background service (%s)\n"+
+					"  Status:   %s\n"+
+					"  Binary:   %s\n"+
+					"  Service:  %s\n"+
+					"  Logs:     %s\n\n"+
+					"To pair another machine:\n\n"+
+					"    tunneler serve pair\n\n"+
+					"Check logs anytime with \"tunneler serve logs -f\".",
+				st.Platform, stateText, printable(st.BinaryPath), printable(st.ConfigPath), printable(st.LogPath),
+			))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: resolve local Tailscale IP on port %d at startup)", authpeer.DefaultPort))
+	cmd.Flags().BoolVar(&allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
+	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "disable ID token serving (serve MCP servers only)")
+	cmd.Flags().BoolVar(&noMCP, "no-mcp", false, "disable MCP server gateway (serve ID tokens only)")
+	cmd.Flags().StringVar(&binaryPath, "binary", "", "path to the tunneler binary to run (default: current executable)")
+	return cmd
+}
+
+func serveUninstallCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "uninstall",
+		Short: "Stop and remove background service",
+		Args:  usage(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			removed, err := service.Uninstall(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if !removed {
+				result(map[string]any{"event": "service_not_installed", "removed": false}, "Background service is not installed.")
+				return nil
+			}
+			result(map[string]any{"event": "service_uninstalled", "removed": true}, "Stopped and removed tunneler background service.")
+			return nil
+		},
+	}
+}
+
+func serveStatusCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Show background service status",
+		Args:  usage(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := service.GetStatus(cmd.Context())
+			if err != nil {
+				return err
+			}
+			peerCount := 0
+			if storePath, err := agentStatePath(); err == nil {
+				if peers, err := authpeer.NewStore(storePath).ListPeers(cmd.Context()); err == nil {
+					peerCount = len(peers)
+				}
+			}
+			mcpCount := 0
+			if cfgPath, err := mcpConfigPath(); err == nil {
+				if cfg, err := mcpgateway.NewConfigStore(cfgPath).Load(cmd.Context()); err == nil {
+					mcpCount = len(cfg.MCPServers)
+				}
+			}
+
+			stateLine := st.State
+			if st.Running && st.PID > 0 {
+				stateLine = fmt.Sprintf("running (pid %d)", st.PID)
+			} else if !st.Installed {
+				stateLine = "not installed (run \"tunneler serve install\" to set up)"
+			}
+
+			var b strings.Builder
+			fmt.Fprintf(&b, "Service (%s): %s\n", st.Platform, stateLine)
+			if st.Installed {
+				fmt.Fprintf(&b, "  Binary:        %s\n", printable(orDash(st.BinaryPath)))
+				fmt.Fprintf(&b, "  Config:        %s\n", printable(st.ConfigPath))
+				fmt.Fprintf(&b, "  Logs:          %s\n", printable(st.LogPath))
+			}
+			fmt.Fprintf(&b, "  Paired peers:  %d\n", peerCount)
+			fmt.Fprintf(&b, "  MCP servers:   %d", mcpCount)
+
+			result(map[string]any{
+				"service":      st,
+				"paired_peers": peerCount,
+				"mcp_servers":  mcpCount,
+			}, b.String())
+			return nil
+		},
+	}
+}
+
+func serveRestartCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "restart",
+		Short: "Restart background service",
+		Args:  usage(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := service.Restart(cmd.Context())
+			if err != nil {
+				return err
+			}
+			stateLine := st.State
+			if st.Running && st.PID > 0 {
+				stateLine = fmt.Sprintf("running (pid %d)", st.PID)
+			}
+			result(map[string]any{
+				"event":  "service_restarted",
+				"status": st,
+			}, fmt.Sprintf("Restarted tunneler background service: %s\n  Logs: %s", stateLine, printable(st.LogPath)))
+			return nil
+		},
+	}
+}
+
+func serveLogsCmd() *cobra.Command {
+	var lines int
+	var follow bool
+	cmd := &cobra.Command{
+		Use:   "logs",
+		Short: "Show background service logs",
+		Args:  usage(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if lines <= 0 {
+				return usageError{errors.New("--lines must be positive")}
+			}
+			_, logPath, err := service.DefaultPaths()
+			if err != nil {
+				return err
+			}
+			return service.TailLogs(cmd.Context(), logPath, lines, follow, os.Stdout)
+		},
+	}
+	cmd.Flags().IntVarP(&lines, "lines", "n", 50, "number of recent log lines to show")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "follow log output")
+	return cmd
+}
+
+func resolveServiceBinary(explicit string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		abs, err := filepath.Abs(explicit)
+		if err != nil {
+			return "", err
+		}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = resolved
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return "", fmt.Errorf("--binary %s: %w", explicit, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("--binary %s is a directory", explicit)
+		}
+		return abs, nil
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	if isEphemeralBuildBinary(exe) {
+		if installed, lookErr := exec.LookPath("tunneler"); lookErr == nil {
+			if resolved, err := filepath.EvalSymlinks(installed); err == nil {
+				installed = resolved
+			}
+			if !isEphemeralBuildBinary(installed) {
+				return installed, nil
+			}
+		}
+		return "", fmt.Errorf("cannot install temporary executable %s as a persistent service; install tunneler first (e.g. \"go install ./cmd/tunneler\") or pass --binary /path/to/tunneler", exe)
+	}
+	return exe, nil
+}
+
+func isEphemeralBuildBinary(path string) bool {
+	cleaned := filepath.Clean(path)
+	if strings.Contains(cleaned, string(filepath.Separator)+"go-build") {
+		return true
+	}
+	tmpDir := filepath.Clean(os.TempDir())
+	if tmpDir != "" && tmpDir != "/" && strings.HasPrefix(cleaned, tmpDir+string(filepath.Separator)) {
+		return true
+	}
+	return false
+}
+
+func captureServiceEnv() map[string]string {
+	env := make(map[string]string)
+	for _, key := range []string{"PATH", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TUNNELER_SERVER"} {
+		if v := os.Getenv(key); v != "" {
+			env[key] = v
+		}
+	}
+	return env
 }
 
 func orDash(s string) string {

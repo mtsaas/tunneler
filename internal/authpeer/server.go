@@ -55,10 +55,27 @@ type Server struct {
 	// WhoIs resolves optional Tailscale peer metadata. Defaults to TailscaleWhoIs.
 	WhoIs func(ctx context.Context, remoteAddr string) (*WhoIsInfo, error)
 
+	// MCPHandler, if non-nil, handles all requests under /v1/mcp/ after the
+	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
+	MCPHandler http.Handler
+
+	// DisableAuth, if true, disables ID token issuance on /v1/token and allows
+	// pairing without a configured coordinator (for MCP-only serving).
+	DisableAuth bool
+
 	serverFP string
 	pairSem  chan struct{}
 	promptMu sync.Mutex
 	initOnce sync.Once
+}
+
+type peerContextKey struct{}
+
+// PeerFromContext returns the authenticated TrustedPeer attached by
+// Server.RequirePeer, or nil if none is present.
+func PeerFromContext(ctx context.Context) *TrustedPeer {
+	p, _ := ctx.Value(peerContextKey{}).(*TrustedPeer)
+	return p
 }
 
 func (s *Server) init() {
@@ -93,13 +110,42 @@ func (s *Server) TLSConfig(ctx context.Context) (*tls.Config, string, error) {
 	}, fp, nil
 }
 
-// Handler returns the HTTP API of the auth agent.
+// Handler returns the HTTP API of the auth agent (and MCP gateway when configured).
 func (s *Server) Handler() http.Handler {
 	s.init()
 	mux := http.NewServeMux()
 	mux.HandleFunc(routePair, s.handlePair)
 	mux.HandleFunc(routeToken, s.handleToken)
+	if s.MCPHandler != nil {
+		mux.Handle("/v1/mcp/", s.RequirePeer(s.MCPHandler))
+	}
 	return mux
+}
+
+// RequirePeer wraps next so only mutually-authenticated paired peers in Store
+// can invoke it. The verified *TrustedPeer is attached to the request context.
+func (s *Server) RequirePeer(next http.Handler) http.Handler {
+	s.init()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientFP, err := s.clientCertFingerprint(r)
+		if err != nil {
+			s.writeError(w, http.StatusForbidden, CodePeerRevoked, err.Error())
+			return
+		}
+		peer, err := s.Store.FindPeer(r.Context(), clientFP)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, CodeBadRequest, err.Error())
+			return
+		}
+		if peer == nil {
+			s.Log.Warn(fmt.Sprintf("Rejected request from unpaired or revoked peer (%s)", r.RemoteAddr), "remote", r.RemoteAddr, "path", r.URL.Path)
+			s.writeError(w, http.StatusForbidden, CodePeerRevoked, fmt.Sprintf("this machine is not paired with %s (or was revoked); run \"tunneler auth login --via %s\"", s.hostLabel(), s.hostLabel()))
+			return
+		}
+		_ = s.Store.TouchPeer(r.Context(), clientFP)
+		ctx := context.WithValue(r.Context(), peerContextKey{}, peer)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (s *Server) clientCertFingerprint(r *http.Request) (string, error) {
@@ -126,19 +172,21 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqServer := strings.TrimRight(strings.TrimSpace(req.Server), "/")
-	currentServer, err := s.CurrentServer(r.Context())
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, CodeBadRequest, err.Error())
-		return
-	}
-	currentServer = strings.TrimRight(strings.TrimSpace(currentServer), "/")
-	if currentServer == "" {
-		s.writeError(w, http.StatusUnauthorized, CodeReauthRequired, fmt.Sprintf("agent on %s has no coordinator configured; run \"tunneler config --server URL\" on %s", s.hostLabel(), s.hostLabel()))
-		return
-	}
-	if reqServer != "" && reqServer != currentServer {
-		s.writeError(w, http.StatusConflict, CodeServerMismatch, fmt.Sprintf("peer coordinator %s does not match agent coordinator %s", reqServer, currentServer))
-		return
+	if !s.DisableAuth {
+		currentServer, err := s.CurrentServer(r.Context())
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, CodeBadRequest, err.Error())
+			return
+		}
+		currentServer = strings.TrimRight(strings.TrimSpace(currentServer), "/")
+		if currentServer == "" {
+			s.writeError(w, http.StatusUnauthorized, CodeReauthRequired, fmt.Sprintf("agent on %s has no coordinator configured; run \"tunneler config --server URL\" on %s", s.hostLabel(), s.hostLabel()))
+			return
+		}
+		if reqServer != "" && reqServer != currentServer {
+			s.writeError(w, http.StatusConflict, CodeServerMismatch, fmt.Sprintf("peer coordinator %s does not match agent coordinator %s", reqServer, currentServer))
+			return
+		}
 	}
 
 	peer, err := s.Store.FindPeer(r.Context(), clientFP)
@@ -152,6 +200,19 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return // response already written
 		}
+	}
+
+	if s.DisableAuth {
+		_ = s.Store.TouchPeer(r.Context(), clientFP)
+		s.Log.Info(fmt.Sprintf("Paired peer %s (%s) (auth token serving disabled)", peer.Name, r.RemoteAddr),
+			"peer", peer.Name, "peer_id", peer.ID, "remote", r.RemoteAddr)
+		writeJSON(w, http.StatusOK, PairResponse{
+			AgentHost:         s.hostLabel(),
+			ServerFingerprint: s.serverFP,
+			PeerID:            peer.ID,
+			AuthDisabled:      true,
+		})
+		return
 	}
 
 	server, idToken, expiresAt, err := s.TokenProvider(r.Context())
@@ -211,7 +272,7 @@ func (s *Server) authorizeNewPeer(w http.ResponseWriter, r *http.Request, client
 		}
 	} else {
 		if s.Approve == nil {
-			s.writeError(w, http.StatusForbidden, CodePairingCodeRequired, fmt.Sprintf("auth server on %s is not interactive; run \"tunneler auth serve pair\" on %s and pass the pairing token or --code", s.hostLabel(), s.hostLabel()))
+			s.writeError(w, http.StatusForbidden, CodePairingCodeRequired, fmt.Sprintf("server on %s is not interactive; run \"tunneler serve pair\" on %s and pass the pairing token or --code", s.hostLabel(), s.hostLabel()))
 			return nil, errors.New("pairing code required")
 		}
 		if strings.TrimSpace(req.Nonce) == "" {
@@ -282,6 +343,10 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if peer == nil {
 		s.Log.Warn(fmt.Sprintf("Rejected token request from unpaired or revoked peer (%s)", r.RemoteAddr), "remote", r.RemoteAddr)
 		s.writeError(w, http.StatusForbidden, CodePeerRevoked, fmt.Sprintf("this machine is not paired with %s (or was revoked); run \"tunneler auth login --via %s\"", s.hostLabel(), s.hostLabel()))
+		return
+	}
+	if s.DisableAuth {
+		s.writeError(w, http.StatusForbidden, CodeAuthDisabled, fmt.Sprintf("auth token serving is disabled on %s (started with --no-auth)", s.hostLabel()))
 		return
 	}
 
