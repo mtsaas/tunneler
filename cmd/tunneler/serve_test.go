@@ -52,10 +52,14 @@ func TestServeTopLevelAndAliases(t *testing.T) {
 }
 
 func TestServeFlagValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
 	cases := [][]string{
-		{"serve", "--no-auth", "--no-mcp"},
-		{"auth", "serve", "--no-auth", "--no-mcp"},
-		{"serve", "install", "--no-auth", "--no-mcp"},
+		{"serve", "--no-auth", "--no-mcp", "--no-ports"},
+		{"auth", "serve", "--no-auth", "--no-mcp", "--no-ports"},
+		{"serve", "install", "--no-auth", "--no-mcp", "--no-ports"},
 		{"serve", "install", "--listen", "192.168.1.5"},
 		{"serve", "logs", "-n", "0"},
 	}

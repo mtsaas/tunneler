@@ -44,6 +44,7 @@ type PairRequest struct {
 	Name     string `json:"name,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
 	Username string `json:"username,omitempty"`
+	Address  string `json:"address,omitempty"`
 	Server   string `json:"server,omitempty"`
 	Nonce    string `json:"nonce"`
 	Code     string `json:"code,omitempty"`

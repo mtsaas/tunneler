@@ -32,6 +32,7 @@ type PairOptions struct {
 	Name                      string
 	Hostname                  string
 	Username                  string
+	LocalAddress              string
 	Server                    string
 	ClientCertPEM             string
 	ClientKeyPEM              string
@@ -131,6 +132,7 @@ func Pair(ctx context.Context, opts PairOptions) (*PairResult, error) {
 		Name:     opts.Name,
 		Hostname: opts.Hostname,
 		Username: opts.Username,
+		Address:  strings.TrimSpace(opts.LocalAddress),
 		Server:   strings.TrimRight(strings.TrimSpace(opts.Server), "/"),
 		Nonce:    nonce,
 		Code:     strings.TrimSpace(opts.Code),

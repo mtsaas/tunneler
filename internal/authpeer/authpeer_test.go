@@ -631,3 +631,127 @@ func TestDisableAuthMode(t *testing.T) {
 		t.Fatalf("MCP request status=%d called=%v, want 200/true", resp.StatusCode, mcpCalled)
 	}
 }
+
+func TestMutualPairingAddressAndPortsHandler(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	portsCalled := false
+	srv := &Server{
+		Store:       store,
+		Hostname:    "macbook-pro",
+		DisableAuth: true,
+		PortsHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p := PeerFromContext(r.Context()); p == nil || p.Name != "mac-studio" {
+				http.Error(w, "missing peer", http.StatusInternalServerError)
+				return
+			}
+			portsCalled = true
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	addr, fp := startTestAgent(t, srv)
+
+	code, _, _, err := store.CreatePairingCode(t.Context(), "macbook-pro", "mac-studio", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("CreatePairingCode: %v", err)
+	}
+
+	res, err := Pair(t.Context(), PairOptions{
+		Address:                   addr,
+		ExpectedServerFingerprint: fp,
+		Code:                      code,
+		Name:                      "mac-studio",
+		Hostname:                  "mac-studio",
+		LocalAddress:              "100.80.10.20:41920",
+	})
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+
+	// Server must have recorded the client's reachable Tailscale address.
+	resolved, err := store.ResolvePeer(t.Context(), "mac-studio")
+	if err != nil {
+		t.Fatalf("ResolvePeer: %v", err)
+	}
+	if got := resolved.ReachableAddress(); got != "100.80.10.20:41920" {
+		t.Fatalf("ReachableAddress() = %q, want 100.80.10.20:41920", got)
+	}
+
+	// Paired peer can access /v1/ports/ endpoints behind RequirePeer.
+	tr, dialAddr, err := NewPeerTransport(PeerConfig{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerTransport: %v", err)
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	resp, err := client.Get("https://" + dialAddr + "/v1/ports/list")
+	if err != nil {
+		t.Fatalf("GET /v1/ports/list: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !portsCalled {
+		t.Fatalf("ports request status=%d called=%v, want 200/true", resp.StatusCode, portsCalled)
+	}
+}
+
+func TestStoreImportIdentityAndResolvePeer(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+
+	certPEM, keyPEM, err := GenerateIdentity("studio")
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+	_, wantFP, err := ParseIdentity(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("ParseIdentity: %v", err)
+	}
+
+	if err := store.ImportIdentityIfMissing(ctx, certPEM, keyPEM); err != nil {
+		t.Fatalf("ImportIdentityIfMissing: %v", err)
+	}
+	gotCert, gotKey, gotFP, err := store.EnsureIdentityPEM(ctx, "ignored")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	if gotFP != wantFP || gotCert != certPEM || gotKey != keyPEM {
+		t.Fatalf("imported identity mismatch: got fp=%s want=%s", gotFP, wantFP)
+	}
+
+	// Importing a second identity must not overwrite an existing valid identity.
+	otherCert, otherKey, err := GenerateIdentity("other")
+	if err != nil {
+		t.Fatalf("GenerateIdentity(other): %v", err)
+	}
+	if err := store.ImportIdentityIfMissing(ctx, otherCert, otherKey); err != nil {
+		t.Fatalf("ImportIdentityIfMissing(second): %v", err)
+	}
+	_, _, gotFP2, err := store.EnsureIdentityPEM(ctx, "ignored")
+	if err != nil || gotFP2 != wantFP {
+		t.Fatalf("existing identity was overwritten: got %s want %s (err=%v)", gotFP2, wantFP, err)
+	}
+
+	// ResolvePeer matches by Name, Tailscale short hostname, ID, and fingerprint prefix.
+	peer, err := store.AddPeer(ctx, TrustedPeer{
+		Name:          "Studio Box",
+		Hostname:      "studio-local",
+		TailscaleNode: "mac-studio.tail123.ts.net",
+		Fingerprint:   wantFP,
+	})
+	if err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	for _, query := range []string{"studio box", "STUDIO-LOCAL", "mac-studio", "mac-studio.tail123.ts.net", peer.ID, wantFP[:16]} {
+		got, err := store.ResolvePeer(ctx, query)
+		if err != nil || got.Fingerprint != wantFP {
+			t.Errorf("ResolvePeer(%q) = %+v, %v; want %s", query, got, err, wantFP)
+		}
+	}
+	if got := peer.ReachableAddress(); got != "mac-studio.tail123.ts.net:41920" {
+		t.Errorf("ReachableAddress fallback to TailscaleNode = %q, want mac-studio.tail123.ts.net:41920", got)
+	}
+}

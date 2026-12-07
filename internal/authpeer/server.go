@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -59,8 +61,12 @@ type Server struct {
 	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
 	MCPHandler http.Handler
 
+	// PortsHandler, if non-nil, handles all requests under /v1/ports/ after the
+	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
+	PortsHandler http.Handler
+
 	// DisableAuth, if true, disables ID token issuance on /v1/token and allows
-	// pairing without a configured coordinator (for MCP-only serving).
+	// pairing without a configured coordinator (for MCP-only / port-mirror serving).
 	DisableAuth bool
 
 	serverFP string
@@ -110,7 +116,7 @@ func (s *Server) TLSConfig(ctx context.Context) (*tls.Config, string, error) {
 	}, fp, nil
 }
 
-// Handler returns the HTTP API of the auth agent (and MCP gateway when configured).
+// Handler returns the HTTP API of the peer server (auth, MCP, and port mirroring).
 func (s *Server) Handler() http.Handler {
 	s.init()
 	mux := http.NewServeMux()
@@ -118,6 +124,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(routeToken, s.handleToken)
 	if s.MCPHandler != nil {
 		mux.Handle("/v1/mcp/", s.RequirePeer(s.MCPHandler))
+	}
+	if s.PortsHandler != nil {
+		mux.Handle("/v1/ports/", s.RequirePeer(s.PortsHandler))
 	}
 	return mux
 }
@@ -142,7 +151,14 @@ func (s *Server) RequirePeer(next http.Handler) http.Handler {
 			s.writeError(w, http.StatusForbidden, CodePeerRevoked, fmt.Sprintf("this machine is not paired with %s (or was revoked); run \"tunneler auth login --via %s\"", s.hostLabel(), s.hostLabel()))
 			return
 		}
-		_ = s.Store.TouchPeer(r.Context(), clientFP)
+		inferredAddr := ""
+		if peer.Address == "" {
+			inferredAddr = resolvePeerAddress("", nil, r.RemoteAddr)
+		}
+		_ = s.Store.TouchPeerWithAddress(r.Context(), clientFP, inferredAddr)
+		if peer.Address == "" && inferredAddr != "" {
+			peer.Address = inferredAddr
+		}
 		ctx := context.WithValue(r.Context(), peerContextKey{}, peer)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -199,6 +215,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		peer, err = s.authorizeNewPeer(w, r, clientFP, req)
 		if err != nil {
 			return // response already written
+		}
+	} else if addr := resolvePeerAddress(req.Address, nil, r.RemoteAddr); addr != "" && addr != peer.Address {
+		peer.Address = addr
+		if updated, err := s.Store.AddPeer(r.Context(), *peer); err == nil {
+			peer = &updated
 		}
 	}
 
@@ -312,6 +333,7 @@ func (s *Server) authorizeNewPeer(w http.ResponseWriter, r *http.Request, client
 		ID:          ShortFingerprint(clientFP),
 		Name:        name,
 		Fingerprint: clientFP,
+		Address:     resolvePeerAddress(req.Address, whois, r.RemoteAddr),
 		Hostname:    hostname,
 		Username:    username,
 	}
@@ -327,6 +349,27 @@ func (s *Server) authorizeNewPeer(w http.ResponseWriter, r *http.Request, client
 	s.Log.Info(fmt.Sprintf("Paired peer %s (%s, id %s)", saved.Name, r.RemoteAddr, saved.ID),
 		"peer", saved.Name, "peer_id", saved.ID, "remote", r.RemoteAddr)
 	return &saved, nil
+}
+
+func resolvePeerAddress(reqAddr string, whois *WhoIsInfo, remoteAddr string) string {
+	if trimmed := strings.TrimSpace(reqAddr); trimmed != "" {
+		if norm, err := NormalizeAddress(trimmed); err == nil {
+			return norm
+		}
+	}
+	if whois != nil {
+		if node := strings.TrimSuffix(strings.TrimSpace(whois.NodeName), "."); node != "" {
+			if norm, err := NormalizeAddress(node); err == nil {
+				return norm
+			}
+		}
+	}
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		if ip, err := netip.ParseAddr(host); err == nil && IsTailscaleIP(ip) {
+			return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", DefaultPort))
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -373,7 +416,11 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.Store.TouchPeer(r.Context(), clientFP)
+	inferredAddr := ""
+	if peer.Address == "" {
+		inferredAddr = resolvePeerAddress("", nil, r.RemoteAddr)
+	}
+	_ = s.Store.TouchPeerWithAddress(r.Context(), clientFP, inferredAddr)
 	s.Log.Info(fmt.Sprintf("Issued ID token to peer %s (%s), expires %s", peer.Name, r.RemoteAddr, expiresAt.Local().Format(time.TimeOnly)),
 		"peer", peer.Name, "peer_id", peer.ID, "remote", r.RemoteAddr, "expires_at", expiresAt)
 
