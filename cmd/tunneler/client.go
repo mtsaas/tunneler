@@ -218,7 +218,7 @@ func (c *client) refreshViaPeer(ctx context.Context, state authState) (string, e
 				host = peerLabel
 			}
 			switch agentErr.Code {
-			case authpeer.CodeReauthRequired, authpeer.CodePeerRevoked, authpeer.CodeServerMismatch:
+			case authpeer.CodeReauthRequired, authpeer.CodePeerRevoked, authpeer.CodeServerMismatch, authpeer.CodeAuthDisabled:
 				return "", &peerError{
 					err:         fmt.Errorf("%w: %w: %s", errNotLoggedIn, errPeerAuth, agentErr.Message),
 					peerCode:    agentErr.Code,
@@ -234,7 +234,7 @@ func (c *client) refreshViaPeer(ctx context.Context, state authState) (string, e
 			}
 		}
 		return "", &peerError{
-			err: fmt.Errorf("%w: cannot reach auth peer %s (%s): %w; make sure \"tunneler auth serve\" is running on %s",
+			err: fmt.Errorf("%w: cannot reach peer %s (%s): %w; make sure \"tunneler serve\" is running on %s",
 				errPeerUnavailable, peerLabel, peer.Address, err, peerLabel),
 			peerCode:    "unreachable",
 			peerHost:    peerLabel,

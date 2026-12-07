@@ -174,19 +174,20 @@ func Pair(ctx context.Context, opts PairOptions) (*PairResult, error) {
 	}, nil
 }
 
-// FetchToken requests a fresh short-lived ID token from a previously paired
-// auth agent using pinned mutual TLS.
-func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenResponse, error) {
+// NewPeerTransport builds an HTTP transport configured with pinned mutual TLS
+// (TLS 1.3 + self-signed Ed25519 fingerprint pinning) for a previously paired
+// auth peer, and returns the transport along with the normalized host:port.
+func NewPeerTransport(peer PeerConfig) (*http.Transport, string, error) {
 	addr, err := NormalizeAddress(peer.Address)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if strings.TrimSpace(peer.ServerFingerprint) == "" {
-		return nil, errors.New("auth peer is missing pinned server fingerprint")
+		return nil, "", errors.New("auth peer is missing pinned server fingerprint")
 	}
 	clientCert, _, err := ParseIdentity(peer.ClientCertPEM, peer.ClientKeyPEM)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	tlsCfg := &tls.Config{
@@ -210,11 +211,20 @@ func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenR
 		},
 	}
 
-	tr := &http.Transport{
-		TLSClientConfig:       tlsCfg,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
+	return &http.Transport{
+		TLSClientConfig:     tlsCfg,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}, addr, nil
+}
+
+// FetchToken requests a fresh short-lived ID token from a previously paired
+// auth agent using pinned mutual TLS.
+func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenResponse, error) {
+	tr, addr, err := NewPeerTransport(peer)
+	if err != nil {
+		return nil, err
 	}
+	tr.ResponseHeaderTimeout = 20 * time.Second
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{
 		Transport: tr,
@@ -240,7 +250,7 @@ func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenR
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return nil, decodeAgentError(resp.StatusCode, resp.Body)
+		return nil, DecodeAgentError(resp.StatusCode, resp.Body)
 	}
 	var out TokenResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
@@ -249,7 +259,8 @@ func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenR
 	return &out, nil
 }
 
-func decodeAgentError(status int, body io.Reader) error {
+// DecodeAgentError decodes a wire ErrorResponse into an *AgentError.
+func DecodeAgentError(status int, body io.Reader) error {
 	var er ErrorResponse
 	_ = json.NewDecoder(io.LimitReader(body, 16<<10)).Decode(&er)
 	return &AgentError{
@@ -258,4 +269,8 @@ func decodeAgentError(status int, body io.Reader) error {
 		Message:   er.Message,
 		AgentHost: er.AgentHost,
 	}
+}
+
+func decodeAgentError(status int, body io.Reader) error {
+	return DecodeAgentError(status, body)
 }

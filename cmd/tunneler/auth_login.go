@@ -36,9 +36,9 @@ and enter the code.
 Sign in in the browser if your organization requires a managed device; the
 device code flow cannot show the identity provider which device signs in.
 
-On an unenrolled machine, use --via to borrow short-lived ID tokens from an
-enrolled machine on the same Tailnet running "tunneler auth serve". The
-enrolled machine keeps its refresh token; this machine receives only
+On an unenrolled machine, use --via to borrow short-lived ID tokens and MCP
+servers from an enrolled machine on the same Tailnet running "tunneler serve".
+The enrolled machine keeps its refresh token; this machine receives only
 short-lived ID tokens and connects directly to the coordinator.`,
 		Example: `$ tunneler auth login
 $ tunneler auth login --via clark-mbp
@@ -64,6 +64,16 @@ $ tunneler auth login --via tpair_1_...`,
 				if peerLabel == "" {
 					peerLabel = c.state.Peer.Address
 				}
+				if c.state.IDToken == "" {
+					result(map[string]any{
+						"event":         "paired",
+						"via":           peerLabel,
+						"peer_address":  c.state.Peer.Address,
+						"auth_disabled": true,
+					}, fmt.Sprintf("\nPaired with %s (MCP only; auth token serving is disabled there). To see available MCP servers:\n\n    tunneler mcp list",
+						printable(peerLabel)))
+					return nil
+				}
 				result(map[string]any{
 					"event":            "logged_in",
 					"server":           c.Server,
@@ -86,8 +96,8 @@ $ tunneler auth login --via tpair_1_...`,
 		},
 	}
 	cmd.Flags().BoolVar(&deviceCode, "device-code", false, "sign in with a code in any browser, instead of opening one here")
-	cmd.Flags().StringVar(&via, "via", "", "authenticate via an enrolled machine running \"tunneler auth serve\" (host[:port] or pairing token)")
-	cmd.Flags().StringVar(&code, "code", "", "one-time pairing code from \"tunneler auth serve pair\"")
+	cmd.Flags().StringVar(&via, "via", "", "authenticate via an enrolled machine running \"tunneler serve\" (host[:port] or pairing token)")
+	cmd.Flags().StringVar(&code, "code", "", "one-time pairing code from \"tunneler serve pair\"")
 	cmd.Flags().StringVar(&name, "name", "", "name for this machine when pairing (defaults to hostname)")
 	return cmd
 }
@@ -171,11 +181,21 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 			}
 		}
 		return &peerError{
-			err:         fmt.Errorf("%w: cannot reach auth peer %s: %w; make sure \"tunneler auth serve\" is running there", errPeerUnavailable, addr, err),
+			err:         fmt.Errorf("%w: cannot reach peer %s: %w; make sure \"tunneler serve\" is running there", errPeerUnavailable, addr, err),
 			peerCode:    "unreachable",
 			peerHost:    addr,
 			peerAddress: addr,
 		}
+	}
+	peerState := authPeerState{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		AgentHost:         res.Response.AgentHost,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}
+	if res.Response.AuthDisabled {
+		return c.storePeerLogin(ctx, "", "", peerState)
 	}
 	server := strings.TrimRight(strings.TrimSpace(res.Response.Server), "/")
 	if err := validateCoordinatorURL(server); err != nil {
@@ -184,13 +204,7 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 	if res.Response.IDToken == "" {
 		return errors.New("auth peer returned no ID token")
 	}
-	return c.storePeerLogin(ctx, server, res.Response.IDToken, authPeerState{
-		Address:           addr,
-		ServerFingerprint: res.ServerFingerprint,
-		AgentHost:         res.Response.AgentHost,
-		ClientCertPEM:     res.ClientCertPEM,
-		ClientKeyPEM:      res.ClientKeyPEM,
-	})
+	return c.storePeerLogin(ctx, server, res.Response.IDToken, peerState)
 }
 
 func validateCoordinatorURL(server string) error {
