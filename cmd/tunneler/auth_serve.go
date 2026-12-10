@@ -310,9 +310,11 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 			SelfHostname: addrInfo.DisplayHost,
 		}
 		pmSrv = &portmirror.Server{
-			Log:         log,
-			IgnorePorts: pmMgr.BoundPorts,
-			IsPeerValid: isPeerValid,
+			Log:            log,
+			Hostname:       addrInfo.DisplayHost,
+			IgnorePorts:    pmMgr.BoundPorts,
+			MirrorsForPeer: pmMgr.MirrorsForPeer,
+			IsPeerValid:    isPeerValid,
 		}
 		defer pmSrv.Close()
 	}
@@ -383,6 +385,22 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	defer ln.Close()
 
+	actualAddr := ln.Addr().String()
+	addrInfo = authpeer.ResolveAgentAddress(actualAddr, tsSelf, localHostname)
+	srv.Hostname = addrInfo.DisplayHost
+	if mcpGW != nil {
+		mcpGW.Hostname = addrInfo.DisplayHost
+	}
+	if pmMgr != nil {
+		pmMgr.SelfHostname = addrInfo.DisplayHost
+	}
+	if pmSrv != nil {
+		pmSrv.Hostname = addrInfo.DisplayHost
+	}
+	if azSrv != nil {
+		azSrv.Hostname = addrInfo.DisplayHost
+	}
+
 	if pmMgr != nil {
 		pmMgrDone = make(chan struct{})
 		go func() {
@@ -408,15 +426,6 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
-
-	actualAddr := ln.Addr().String()
-	addrInfo = authpeer.ResolveAgentAddress(actualAddr, tsSelf, localHostname)
-	if mcpGW != nil {
-		mcpGW.Hostname = addrInfo.DisplayHost
-	}
-	if azSrv != nil {
-		azSrv.Hostname = addrInfo.DisplayHost
-	}
 
 	mcpNames := []string{}
 	mcpSummary := "disabled (--no-mcp)"

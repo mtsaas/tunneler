@@ -18,7 +18,10 @@ const (
 	pathToken = "/v1/token"
 	pathInfo  = "/v1/info"
 
-	headerClientVersion = "X-Tunneler-Version"
+	// HeaderClientVersion carries the calling tunneler CLI/daemon version on
+	// peer-to-peer mTLS requests.
+	HeaderClientVersion = "X-Tunneler-Version"
+	headerClientVersion = HeaderClientVersion
 
 	pairTokenPrefix = "tpair_1_"
 )

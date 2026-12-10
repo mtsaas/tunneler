@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -19,14 +20,18 @@ import (
 	"github.com/mtsaas/tunneler/internal/portmirror"
 )
 
-const daemonSyncWaitTimeout = 1500 * time.Millisecond
+const (
+	daemonSyncWaitTimeout  = 1500 * time.Millisecond
+	peerMirrorQueryTimeout = 3 * time.Second
+)
 
 func portsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ports",
-		Short:   "Mirror localhost ports from paired peers",
+		Short:   "Mirror localhost ports across paired peers",
 		GroupID: groupCore,
-		Long: `Mirror localhost TCP ports and port ranges from paired machines over your Tailnet.
+		Long: `Mirror localhost TCP ports and port ranges from paired machines over your Tailnet,
+and query what local ports on this machine appear as on paired peers.
 
 Run "tunneler serve install" on both machines and pair them once with
 "tunneler serve pair" + "tunneler auth login --via". From your daily driver,
@@ -38,12 +43,17 @@ or pin individual ports immediately:
   * Single ports (e.g. 9222 or 15432:5432): bound immediately so scripts and
     coding agents can connect without waiting.
 
+From the machine running services, use "tunneler ports resolve [port...]" to
+discover what local ports appear as on paired peers (including --offset shifts
+and explicit remappings).
+
 Changes take effect automatically in your running "tunneler serve" daemon.`,
 		Example: `$ tunneler ports add 5000-5999 --from mac-studio
 $ tunneler ports add 5000-5999 --offset 10000 --from mac-studio
 $ tunneler ports add 9222 15432:5432 --from mac-studio
 $ tunneler ports exclude 5000 --from mac-studio
 $ tunneler ports list
+$ tunneler ports resolve 5173
 $ tunneler ports remove 9222 --from mac-studio`,
 	}
 	cmd.AddCommand(
@@ -51,6 +61,7 @@ $ tunneler ports remove 9222 --from mac-studio`,
 		portsExcludeCmd(),
 		portsRemoveCmd(),
 		portsListCmd(),
+		portsResolveCmd(),
 	)
 	return cmd
 }
@@ -442,6 +453,418 @@ func portsListCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&fromPeer, "from", "", "filter by paired peer name or ID")
 	return cmd
+}
+
+type resolvedPeerStatus struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Hostname       string `json:"hostname,omitempty"`
+	Address        string `json:"address,omitempty"`
+	Status         string `json:"status"` // "connected", "offline", "revoked", "unsupported", "no-address"
+	Connected      bool   `json:"connected"`
+	WatchConnected bool   `json:"watch_connected,omitempty"`
+	WatchError     string `json:"watch_error,omitempty"`
+	RuleCount      int    `json:"rule_count"`
+	MirrorCount    int    `json:"mirror_count"`
+	Error          string `json:"error,omitempty"`
+}
+
+func portsResolveCmd() *cobra.Command {
+	var targetPeer string
+	cmd := &cobra.Command{
+		Use:     "resolve [port...]",
+		Aliases: []string{"lookup", "where"},
+		Short:   "Show what local ports appear as on paired peers",
+		Long: `Query paired peers over Tailscale to find out what local port(s) on this
+machine appear as on those peers, including --offset shifts and explicit
+local:remote remappings.
+
+Pass one or more local port numbers (or localhost:PORT) to resolve where each
+port appears on paired peers, whether actively mirrored right now ("mirrored"),
+matched by a dynamic range rule ("configured"), excluded ("excluded"), or in
+conflict ("conflict").
+
+Omit port arguments to list all rules and active mirrors paired peers maintain
+for this machine.`,
+		Annotations: map[string]string{
+			helpJSON: `{
+  "query_ports": [5173],
+  "peers": [{"id", "name", "hostname", "address", "status", "connected", "watch_connected", "rule_count", "mirror_count"}],
+  "mappings": [{"local_port", "peer", "peer_id", "peer_hostname", "peer_port", "peer_listen", "status", "active", "process", "rule", "error"}],
+  "rules": [{"peer", "peer_id", "type", "local_start", "local_end", "peer_start", "peer_end", "offset", "exclude", "rule"}]
+}
+mapping.status is one of: mirrored, configured, excluded, conflict, error.
+mapping.active is true only when status is "mirrored".`,
+		},
+		Example: `$ tunneler ports resolve 5173
+$ tunneler ports resolve 5173 5432 --output json
+$ tunneler ports resolve 5173 --peer macbook-pro
+$ tunneler ports resolve`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runPortsResolve(cmd.Context(), targetPeer, args)
+		},
+	}
+	cmd.Flags().StringVar(&targetPeer, "peer", "", "paired peer name or ID to query (default: all paired peers)")
+	return cmd
+}
+
+func runPortsResolve(ctx context.Context, targetPeer string, rawPorts []string) error {
+	queryPorts := make([]int, 0, len(rawPorts))
+	seenPorts := make(map[int]bool, len(rawPorts))
+	for _, raw := range rawPorts {
+		p, err := portmirror.ParseLocalPortQuery(raw)
+		if err != nil {
+			return usageError{err}
+		}
+		if !seenPorts[p] {
+			seenPorts[p] = true
+			queryPorts = append(queryPorts, p)
+		}
+	}
+
+	storePath, err := agentStatePath()
+	if err != nil {
+		return err
+	}
+	store := authpeer.NewStore(storePath)
+	if c, loadErr := loadClient(); loadErr == nil {
+		adoptLegacyPeerState(ctx, store, c)
+	}
+	allPeers, err := store.ListPeers(ctx)
+	if err != nil {
+		return err
+	}
+
+	var peers []authpeer.TrustedPeer
+	if q := strings.TrimSpace(targetPeer); q != "" {
+		resolved, err := store.ResolvePeer(ctx, q)
+		if err != nil {
+			if len(allPeers) > 0 {
+				choices := make([]peerChoice, 0, len(allPeers))
+				for _, p := range allPeers {
+					choices = append(choices, peerChoice{name: p.Name, address: p.ReachableAddress()})
+				}
+				slices.SortFunc(choices, func(a, b peerChoice) int {
+					return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name))
+				})
+				return fmt.Errorf("%w (paired peers: %s)", err, formatPeerChoiceNames(choices))
+			}
+			return fmt.Errorf("%w; pair a machine first with \"tunneler auth login --via\" or \"tunneler serve pair\"", err)
+		}
+		peers = []authpeer.TrustedPeer{*resolved}
+	} else {
+		peers = allPeers
+	}
+
+	slices.SortFunc(peers, func(a, b authpeer.TrustedPeer) int {
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+
+	if len(peers) == 0 {
+		if outputJSON {
+			payload := map[string]any{
+				"peers":    []resolvedPeerStatus{},
+				"mappings": []portmirror.PortMapping{},
+				"rules":    []portmirror.RuleMapping{},
+			}
+			if len(queryPorts) > 0 {
+				payload["query_ports"] = queryPorts
+			}
+			result(payload, "")
+			return nil
+		}
+		fmt.Println(`No paired machines found. Pair one with "tunneler auth login --via" or "tunneler serve pair".`)
+		return nil
+	}
+
+	localHost, _ := os.Hostname()
+	certPEM, keyPEM, _, idErr := store.EnsureIdentityPEM(ctx, localHost)
+
+	type queryOutcome struct {
+		status resolvedPeerStatus
+		result *portmirror.PeerMirrors
+	}
+	outcomes := make([]queryOutcome, len(peers))
+	var wg sync.WaitGroup
+	for i, p := range peers {
+		addr := p.ReachableAddress()
+		outcomes[i].status = resolvedPeerStatus{
+			ID:       p.ID,
+			Name:     p.Name,
+			Hostname: p.Hostname,
+			Address:  addr,
+		}
+		if addr == "" {
+			outcomes[i].status.Status = "no-address"
+			outcomes[i].status.Error = "no stored Tailscale address"
+			continue
+		}
+		if idErr != nil {
+			outcomes[i].status.Status = "offline"
+			outcomes[i].status.Error = idErr.Error()
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, tp authpeer.TrustedPeer, peerAddr string) {
+			defer wg.Done()
+			qCtx, cancel := context.WithTimeout(ctx, peerMirrorQueryTimeout)
+			defer cancel()
+
+			pm, err := portmirror.FetchPeerMirrors(qCtx, authpeer.PeerConfig{
+				Address:           peerAddr,
+				ServerFingerprint: tp.Fingerprint,
+				ClientCertPEM:     certPEM,
+				ClientKeyPEM:      keyPEM,
+			})
+			if err != nil {
+				var ae *authpeer.AgentError
+				if errors.As(err, &ae) && ae.Code == authpeer.CodePeerRevoked {
+					outcomes[idx].status.Status = "revoked"
+					outcomes[idx].status.Error = ae.Message
+				} else {
+					outcomes[idx].status.Status = "offline"
+					outcomes[idx].status.Error = err.Error()
+				}
+				return
+			}
+			if pm.Unsupported {
+				outcomes[idx].status.Status = "unsupported"
+				outcomes[idx].status.Error = "peer runs an older tunneler version or has --no-ports"
+				return
+			}
+			if pm.Hostname != "" {
+				outcomes[idx].status.Hostname = pm.Hostname
+			}
+			outcomes[idx].status.Status = "connected"
+			outcomes[idx].status.Connected = true
+			outcomes[idx].status.WatchConnected = pm.Connected
+			outcomes[idx].status.WatchError = pm.Error
+			outcomes[idx].status.RuleCount = len(pm.Rules)
+			outcomes[idx].status.MirrorCount = len(pm.Mirrors)
+			outcomes[idx].result = pm
+		}(i, p, addr)
+	}
+	wg.Wait()
+
+	peerStatuses := make([]resolvedPeerStatus, 0, len(outcomes))
+	mappings := []portmirror.PortMapping{}
+	rules := []portmirror.RuleMapping{}
+	connectedCount := 0
+
+	for _, o := range outcomes {
+		peerStatuses = append(peerStatuses, o.status)
+		if !o.status.Connected || o.result == nil {
+			continue
+		}
+		connectedCount++
+		rules = append(rules, portmirror.RuleMappings(o.status.Name, o.status.ID, *o.result)...)
+		if len(queryPorts) > 0 {
+			for _, p := range queryPorts {
+				mappings = append(mappings, portmirror.ResolvePort(o.status.Name, o.status.ID, *o.result, p)...)
+			}
+		} else {
+			mappings = append(mappings, portmirror.ActiveMappings(o.status.Name, o.status.ID, *o.result)...)
+		}
+	}
+
+	slices.SortFunc(mappings, func(a, b portmirror.PortMapping) int {
+		if a.LocalPort != b.LocalPort {
+			return a.LocalPort - b.LocalPort
+		}
+		if c := strings.Compare(strings.ToLower(a.Peer), strings.ToLower(b.Peer)); c != 0 {
+			return c
+		}
+		return a.PeerPort - b.PeerPort
+	})
+	slices.SortFunc(rules, func(a, b portmirror.RuleMapping) int {
+		if c := strings.Compare(strings.ToLower(a.Peer), strings.ToLower(b.Peer)); c != 0 {
+			return c
+		}
+		if a.Exclude != b.Exclude {
+			if !a.Exclude {
+				return -1
+			}
+			return 1
+		}
+		if a.LocalStart != b.LocalStart {
+			return a.LocalStart - b.LocalStart
+		}
+		if a.LocalEnd != b.LocalEnd {
+			return a.LocalEnd - b.LocalEnd
+		}
+		return a.PeerStart - b.PeerStart
+	})
+
+	if outputJSON {
+		payload := map[string]any{
+			"peers":    peerStatuses,
+			"mappings": mappings,
+			"rules":    rules,
+		}
+		if len(queryPorts) > 0 {
+			payload["query_ports"] = queryPorts
+		}
+		result(payload, "")
+		return nil
+	}
+
+	if len(queryPorts) > 0 {
+		printResolvedPortMappings(queryPorts, peerStatuses, mappings, connectedCount, strings.TrimSpace(targetPeer) != "")
+	} else {
+		printAllPeerMirrors(peerStatuses, rules, mappings, connectedCount)
+	}
+	return nil
+}
+
+func printResolvedPortMappings(queryPorts []int, peers []resolvedPeerStatus, mappings []portmirror.PortMapping, connectedCount int, singlePeer bool) {
+	if len(mappings) > 0 {
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "LOCAL\tPEER PORT\tPEER\tPROCESS\tSTATUS\tRULE")
+		for _, m := range mappings {
+			peerPort := "-"
+			if m.PeerPort > 0 {
+				peerPort = m.PeerListen
+			}
+			status := m.Status
+			if m.Error != "" && m.Status != "mirrored" {
+				status = fmt.Sprintf("%s (%s)", m.Status, m.Error)
+			}
+			fmt.Fprintf(w, ":%d\t%s\t%s\t%s\t%s\t%s\n",
+				m.LocalPort, peerPort, printable(m.Peer), printable(orDash(m.Process)),
+				printable(status), printable(orDash(m.Rule)))
+		}
+		w.Flush()
+
+		matched := make(map[int]bool, len(mappings))
+		for _, m := range mappings {
+			matched[m.LocalPort] = true
+		}
+		var unmapped []string
+		for _, p := range queryPorts {
+			if !matched[p] {
+				unmapped = append(unmapped, strconv.Itoa(p))
+			}
+		}
+		if len(unmapped) > 0 {
+			if len(unmapped) == 1 {
+				fmt.Printf("\nPort %s is not mirrored by any connected peer.\n", unmapped[0])
+			} else {
+				fmt.Printf("\nPorts %s are not mirrored by any connected peer.\n", strings.Join(unmapped, ", "))
+			}
+		}
+	} else if connectedCount == 0 {
+		fmt.Println("Could not reach any paired peer to resolve ports.")
+	} else if len(queryPorts) == 1 {
+		if singlePeer && len(peers) == 1 {
+			fmt.Printf("Port %d is not mirrored on %s.\n", queryPorts[0], printable(peers[0].Name))
+		} else {
+			fmt.Printf("Port %d is not mirrored by any connected peer.\n", queryPorts[0])
+		}
+	} else {
+		portStrs := make([]string, len(queryPorts))
+		for i, p := range queryPorts {
+			portStrs[i] = strconv.Itoa(p)
+		}
+		if singlePeer && len(peers) == 1 {
+			fmt.Printf("Ports %s are not mirrored on %s.\n", strings.Join(portStrs, ", "), printable(peers[0].Name))
+		} else {
+			fmt.Printf("Ports %s are not mirrored by any connected peer.\n", strings.Join(portStrs, ", "))
+		}
+	}
+
+	printPeerResolveFootnotes(peers)
+}
+
+func printAllPeerMirrors(peers []resolvedPeerStatus, rules []portmirror.RuleMapping, mappings []portmirror.PortMapping, connectedCount int) {
+	if connectedCount == 0 {
+		fmt.Println("Could not reach any paired peer.")
+		printPeerResolveFootnotes(peers)
+		return
+	}
+	if len(rules) == 0 && len(mappings) == 0 {
+		fmt.Println("No paired peers are currently configured to mirror ports from this machine.")
+		printPeerResolveFootnotes(peers)
+		return
+	}
+	if len(rules) > 0 {
+		fmt.Println("PEER RULES")
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "PEER\tTYPE\tLOCAL PORTS\tPEER PORTS\tOFFSET")
+		for _, r := range rules {
+			localSpec := formatPortBounds(r.LocalStart, r.LocalEnd)
+			peerSpec := "-"
+			offsetSpec := "-"
+			if !r.Exclude {
+				peerSpec = formatPortBounds(r.PeerStart, r.PeerEnd)
+				if r.Offset == 0 {
+					offsetSpec = "0"
+				} else {
+					offsetSpec = fmt.Sprintf("%+d", r.Offset)
+				}
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+				printable(r.Peer), r.Type, localSpec, peerSpec, offsetSpec)
+		}
+		w.Flush()
+	}
+
+	if len(rules) > 0 {
+		fmt.Println("\nACTIVE PEER MIRRORS")
+	} else {
+		fmt.Println("ACTIVE PEER MIRRORS")
+	}
+	if len(mappings) == 0 {
+		fmt.Println("No local ports are currently mirrored by connected peers.")
+	} else {
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "LOCAL\tPEER PORT\tPEER\tPROCESS\tSTATUS")
+		for _, m := range mappings {
+			status := m.Status
+			if m.Error != "" && m.Status != "mirrored" {
+				status = fmt.Sprintf("%s (%s)", m.Status, m.Error)
+			}
+			fmt.Fprintf(w, ":%d\t%s\t%s\t%s\t%s\n",
+				m.LocalPort, m.PeerListen, printable(m.Peer), printable(orDash(m.Process)), printable(status))
+		}
+		w.Flush()
+	}
+	printPeerResolveFootnotes(peers)
+}
+
+func printPeerResolveFootnotes(peers []resolvedPeerStatus) {
+	var unavailable []string
+	var disconnectedWatch []resolvedPeerStatus
+	for _, p := range peers {
+		if !p.Connected {
+			msg := fmt.Sprintf("%s (%s", printable(p.Name), printable(p.Status))
+			if p.Error != "" {
+				msg += ": " + printable(p.Error)
+			}
+			msg += ")"
+			unavailable = append(unavailable, msg)
+		} else if p.RuleCount > 0 && !p.WatchConnected {
+			disconnectedWatch = append(disconnectedWatch, p)
+		}
+	}
+	if len(unavailable) > 0 {
+		fmt.Printf("\nUnavailable peers: %s\n", strings.Join(unavailable, ", "))
+	}
+	for _, p := range disconnectedWatch {
+		if p.WatchError != "" {
+			fmt.Printf("\nNote: %s is not currently watching this machine's ports (%s); make sure \"tunneler serve\" is running here.\n",
+				printable(p.Name), printable(p.WatchError))
+		} else {
+			fmt.Printf("\nNote: %s is not currently watching this machine's ports; make sure \"tunneler serve\" is running here.\n",
+				printable(p.Name))
+		}
+	}
+}
+
+func formatPortBounds(start, end int) string {
+	if end > start {
+		return fmt.Sprintf("%d-%d", start, end)
+	}
+	return strconv.Itoa(start)
 }
 
 type peerChoice struct {

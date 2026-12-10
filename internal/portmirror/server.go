@@ -29,10 +29,11 @@ type Snapshot struct {
 	Listeners []ListenerInfo `json:"listeners"`
 }
 
-// Server serves /v1/ports/list, /v1/ports/watch (SSE), and /v1/ports/dial/{port}
-// (WebSocket TCP splice) behind authpeer.Server.RequirePeer.
+// Server serves /v1/ports/list, /v1/ports/watch (SSE), /v1/ports/mirrors, and
+// /v1/ports/dial/{port} (WebSocket TCP splice) behind authpeer.Server.RequirePeer.
 type Server struct {
-	Log *slog.Logger
+	Log      *slog.Logger
+	Hostname string
 
 	// ListListeners enumerates local listening TCP sockets. Defaults to
 	// ListLocalListeners when nil.
@@ -46,6 +47,10 @@ type Server struct {
 	// discovery and refused by /v1/ports/dial (used to prevent mirror loops
 	// when two machines mirror each other).
 	IgnorePorts func() map[int]bool
+
+	// MirrorsForPeer, if non-nil, returns the mirror rules and live mirrors
+	// this daemon maintains for the authenticated calling peer (by fingerprint).
+	MirrorsForPeer func(ctx context.Context, fingerprint string) (PeerMirrors, error)
 
 	// IsPeerValid, if non-nil, is checked on keepalives to terminate active
 	// watch streams immediately after a peer is revoked.
@@ -137,11 +142,41 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleList(w, r)
 	case path == "/watch" && r.Method == http.MethodGet:
 		s.handleWatch(w, r)
+	case path == "/mirrors" && r.Method == http.MethodGet:
+		s.handleMirrors(w, r)
 	case strings.HasPrefix(path, "/dial/") && r.Method == http.MethodGet:
 		s.handleDial(w, r, strings.TrimPrefix(path, "/dial/"))
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) handleMirrors(w http.ResponseWriter, r *http.Request) {
+	peer := authpeer.PeerFromContext(r.Context())
+	if peer == nil {
+		http.Error(w, "peer authentication required", http.StatusForbidden)
+		return
+	}
+	var out PeerMirrors
+	if s.MirrorsForPeer != nil {
+		var err error
+		out, err = s.MirrorsForPeer(r.Context(), peer.Fingerprint)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("list peer mirrors: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
+	if out.Hostname == "" {
+		out.Hostname = s.Hostname
+	}
+	if out.Rules == nil {
+		out.Rules = []Rule{}
+	}
+	if out.Mirrors == nil {
+		out.Mirrors = []ActiveMirror{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) scan(ctx context.Context) ([]ListenerInfo, error) {

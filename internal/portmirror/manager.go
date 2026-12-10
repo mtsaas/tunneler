@@ -20,6 +20,7 @@ import (
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
 	"github.com/mtsaas/tunneler/internal/tunnel"
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 const (
@@ -48,11 +49,17 @@ type Manager struct {
 	authStat       fileStamp
 	peers          map[string]*peerState // keyed by normalized rule.Peer
 	mirrors        map[int]*boundMirror  // keyed by LocalPort
+	lastMirrors    []trackedMirror
 	lastStateBytes []byte
 	lastWrittenRev string
 	reconcileCh    chan struct{}
 	activeConns    map[net.Conn]struct{}
 	closed         bool
+}
+
+type trackedMirror struct {
+	peerKey string
+	mirror  ActiveMirror
 }
 
 type fileStamp struct {
@@ -136,6 +143,98 @@ func (m *Manager) BoundPorts() map[int]bool {
 	return out
 }
 
+// MirrorsForPeer returns the rules and live mirrors this Manager maintains for
+// the authenticated peer identified by fingerprint. Rules and mirrors targeting
+// other peers are never included.
+func (m *Manager) MirrorsForPeer(ctx context.Context, fingerprint string) (PeerMirrors, error) {
+	out := PeerMirrors{
+		Hostname: m.SelfHostname,
+		Rules:    []Rule{},
+		Mirrors:  []ActiveMirror{},
+	}
+	if strings.TrimSpace(fingerprint) == "" {
+		return out, nil
+	}
+
+	m.mu.Lock()
+	cfg := m.cfg
+	hasLoaded := m.cfgStat.exists || len(cfg.Rules) > 0 || cfg.Revision != ""
+	rulesCopy := make([]Rule, len(cfg.Rules))
+	copy(rulesCopy, cfg.Rules)
+
+	matchingKeys := make(map[string]bool)
+	checkedKeys := make(map[string]bool)
+	for key, ps := range m.peers {
+		if ps == nil {
+			continue
+		}
+		if ps.fingerprint != "" {
+			checkedKeys[key] = true
+			if authpeer.EqualFingerprint(ps.fingerprint, fingerprint) {
+				matchingKeys[key] = true
+				if ps.connected {
+					out.Connected = true
+				} else if out.Error == "" && ps.errMsg != "" {
+					out.Error = ps.errMsg
+				}
+			}
+		}
+	}
+	mirrorsSnapshot := make([]trackedMirror, len(m.lastMirrors))
+	copy(mirrorsSnapshot, m.lastMirrors)
+	m.mu.Unlock()
+
+	// If Run() has not loaded config yet (for example in standalone tests),
+	// read ports.json directly.
+	if !hasLoaded && m.ConfigStore != nil {
+		if loaded, err := m.ConfigStore.Load(ctx); err == nil {
+			rulesCopy = loaded.Rules
+		}
+	}
+
+	// Resolve any rule peer keys not yet present in m.peers (e.g. brand-new
+	// config or before the first reconcile pass) via AuthStore.
+	for _, r := range rulesCopy {
+		key := strings.ToLower(strings.TrimSpace(r.Peer))
+		if key == "" || checkedKeys[key] {
+			continue
+		}
+		checkedKeys[key] = true
+		if m.AuthStore != nil {
+			if resolved, err := m.AuthStore.ResolvePeer(ctx, r.Peer); err == nil && resolved != nil {
+				if authpeer.EqualFingerprint(resolved.Fingerprint, fingerprint) {
+					matchingKeys[key] = true
+				}
+			}
+		}
+	}
+
+	if out.Connected {
+		out.Error = ""
+	}
+
+	for _, r := range rulesCopy {
+		key := strings.ToLower(strings.TrimSpace(r.Peer))
+		if matchingKeys[key] {
+			out.Rules = append(out.Rules, r)
+		}
+	}
+	for _, tm := range mirrorsSnapshot {
+		if matchingKeys[tm.peerKey] {
+			out.Mirrors = append(out.Mirrors, tm.mirror)
+		}
+	}
+
+	sortRules(out.Rules)
+	slices.SortFunc(out.Mirrors, func(a, b ActiveMirror) int {
+		if a.RemotePort != b.RemotePort {
+			return a.RemotePort - b.RemotePort
+		}
+		return a.LocalPort - b.LocalPort
+	})
+	return out, nil
+}
+
 // Run blocks until ctx is cancelled, continuously syncing ports.json, watching
 // peers, and maintaining mirrored local ports.
 func (m *Manager) Run(ctx context.Context) error {
@@ -193,6 +292,7 @@ func (m *Manager) shutdown() {
 		conns = append(conns, c)
 		delete(m.activeConns, c)
 	}
+	m.lastMirrors = nil
 	m.mu.Unlock()
 
 	for _, bm := range mirrors {
@@ -406,7 +506,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 	}
 
 	// Now bind any newly desired mirrors.
-	var activeMirrors []ActiveMirror
+	var tracked []trackedMirror
 	portsToCheck := make([]int, 0, len(desired))
 	for p := range desired {
 		portsToCheck = append(portsToCheck, p)
@@ -427,13 +527,16 @@ func (m *Manager) reconcile(ctx context.Context) {
 		m.mu.Unlock()
 
 		if alreadyBound && bm != nil {
-			activeMirrors = append(activeMirrors, ActiveMirror{
-				Peer:       want.peerName,
-				LocalPort:  want.localPort,
-				RemotePort: want.remotePort,
-				Process:    want.process,
-				Rule:       want.rule,
-				Status:     "mirrored",
+			tracked = append(tracked, trackedMirror{
+				peerKey: want.peerKey,
+				mirror: ActiveMirror{
+					Peer:       want.peerName,
+					LocalPort:  want.localPort,
+					RemotePort: want.remotePort,
+					Process:    want.process,
+					Rule:       want.rule,
+					Status:     "mirrored",
+				},
 			})
 			continue
 		}
@@ -443,14 +546,17 @@ func (m *Manager) reconcile(ctx context.Context) {
 			if peerErrMsg != "" {
 				errText = peerErrMsg
 			}
-			activeMirrors = append(activeMirrors, ActiveMirror{
-				Peer:       want.peerName,
-				LocalPort:  want.localPort,
-				RemotePort: want.remotePort,
-				Process:    want.process,
-				Rule:       want.rule,
-				Status:     "error",
-				Error:      errText,
+			tracked = append(tracked, trackedMirror{
+				peerKey: want.peerKey,
+				mirror: ActiveMirror{
+					Peer:       want.peerName,
+					LocalPort:  want.localPort,
+					RemotePort: want.remotePort,
+					Process:    want.process,
+					Rule:       want.rule,
+					Status:     "error",
+					Error:      errText,
+				},
 			})
 			continue
 		}
@@ -461,14 +567,17 @@ func (m *Manager) reconcile(ctx context.Context) {
 			if isAddrInUse(bindErr) {
 				status = "conflict"
 			}
-			activeMirrors = append(activeMirrors, ActiveMirror{
-				Peer:       want.peerName,
-				LocalPort:  want.localPort,
-				RemotePort: want.remotePort,
-				Process:    want.process,
-				Rule:       want.rule,
-				Status:     status,
-				Error:      bindErr.Error(),
+			tracked = append(tracked, trackedMirror{
+				peerKey: want.peerKey,
+				mirror: ActiveMirror{
+					Peer:       want.peerName,
+					LocalPort:  want.localPort,
+					RemotePort: want.remotePort,
+					Process:    want.process,
+					Rule:       want.rule,
+					Status:     status,
+					Error:      bindErr.Error(),
+				},
 			})
 			continue
 		}
@@ -492,33 +601,47 @@ func (m *Manager) reconcile(ctx context.Context) {
 			go m.acceptLoop(mirrorCtx, ln, dialClient, want.address, want.remotePort)
 		}
 		m.Log.Info("Mirrored port", "local_port", want.localPort, "remote_port", want.remotePort, "peer", want.peerName, "process", want.process)
-		activeMirrors = append(activeMirrors, ActiveMirror{
-			Peer:       want.peerName,
-			LocalPort:  want.localPort,
-			RemotePort: want.remotePort,
-			Process:    want.process,
-			Rule:       want.rule,
-			Status:     "mirrored",
+		tracked = append(tracked, trackedMirror{
+			peerKey: want.peerKey,
+			mirror: ActiveMirror{
+				Peer:       want.peerName,
+				LocalPort:  want.localPort,
+				RemotePort: want.remotePort,
+				Process:    want.process,
+				Rule:       want.rule,
+				Status:     "mirrored",
+			},
 		})
 	}
 
-	activeMirrors = append(activeMirrors, conflicts...)
-	slices.SortFunc(activeMirrors, func(a, b ActiveMirror) int {
-		if a.LocalPort != b.LocalPort {
-			return a.LocalPort - b.LocalPort
+	tracked = append(tracked, conflicts...)
+	slices.SortFunc(tracked, func(a, b trackedMirror) int {
+		if a.mirror.LocalPort != b.mirror.LocalPort {
+			return a.mirror.LocalPort - b.mirror.LocalPort
 		}
-		return strings.Compare(a.Peer, b.Peer)
+		return strings.Compare(a.mirror.Peer, b.mirror.Peer)
 	})
+
+	activeMirrors := make([]ActiveMirror, len(tracked))
+	for i, tm := range tracked {
+		activeMirrors[i] = tm.mirror
+	}
 	slices.SortFunc(peerStatuses, func(a, b PeerStatus) int {
 		return strings.Compare(strings.ToLower(a.Peer), strings.ToLower(b.Peer))
 	})
 
+	m.mu.Lock()
+	if !m.closed {
+		m.lastMirrors = tracked
+	}
+	m.mu.Unlock()
+
 	m.persistState(cfg.Revision, peerStatuses, activeMirrors)
 }
 
-func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []ActiveMirror, []PeerStatus) {
+func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []trackedMirror, []PeerStatus) {
 	desired := make(map[int]desiredMirror)
-	var conflicts []ActiveMirror
+	var conflicts []trackedMirror
 	var peerStatuses []PeerStatus
 
 	// Organize rules by peerKey.
@@ -613,14 +736,17 @@ func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []Act
 				if existing.peerKey == key && existing.remotePort == rp {
 					continue
 				}
-				conflicts = append(conflicts, ActiveMirror{
-					Peer:       name,
-					LocalPort:  lp,
-					RemotePort: rp,
-					Process:    proc,
-					Rule:       r.Display(),
-					Status:     "conflict",
-					Error:      fmt.Sprintf("local port %d already assigned to %s:%d", lp, existing.peerName, existing.remotePort),
+				conflicts = append(conflicts, trackedMirror{
+					peerKey: key,
+					mirror: ActiveMirror{
+						Peer:       name,
+						LocalPort:  lp,
+						RemotePort: rp,
+						Process:    proc,
+						Rule:       r.Display(),
+						Status:     "conflict",
+						Error:      fmt.Sprintf("local port %d already assigned to %s:%d", lp, existing.peerName, existing.remotePort),
+					},
 				})
 				continue
 			}
@@ -663,26 +789,32 @@ func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []Act
 					continue
 				}
 				// Another peer (or explicit remapping) already claimed this local port.
-				conflicts = append(conflicts, ActiveMirror{
-					Peer:       name,
-					LocalPort:  localPort,
-					RemotePort: li.Port,
-					Process:    li.Process,
-					Rule:       matchedRule.Display(),
-					Status:     "conflict",
-					Error:      fmt.Sprintf("local port %d already assigned to %s:%d", localPort, existing.peerName, existing.remotePort),
+				conflicts = append(conflicts, trackedMirror{
+					peerKey: key,
+					mirror: ActiveMirror{
+						Peer:       name,
+						LocalPort:  localPort,
+						RemotePort: li.Port,
+						Process:    li.Process,
+						Rule:       matchedRule.Display(),
+						Status:     "conflict",
+						Error:      fmt.Sprintf("local port %d already assigned to %s:%d", localPort, existing.peerName, existing.remotePort),
+					},
 				})
 				continue
 			}
 			if countPerPeer[key] >= m.MaxPortsPerPeer {
-				conflicts = append(conflicts, ActiveMirror{
-					Peer:       name,
-					LocalPort:  localPort,
-					RemotePort: li.Port,
-					Process:    li.Process,
-					Rule:       matchedRule.Display(),
-					Status:     "error",
-					Error:      fmt.Sprintf("max mirrored ports per peer (%d) reached", m.MaxPortsPerPeer),
+				conflicts = append(conflicts, trackedMirror{
+					peerKey: key,
+					mirror: ActiveMirror{
+						Peer:       name,
+						LocalPort:  localPort,
+						RemotePort: li.Port,
+						Process:    li.Process,
+						Rule:       matchedRule.Display(),
+						Status:     "error",
+						Error:      fmt.Sprintf("max mirrored ports per peer (%d) reached", m.MaxPortsPerPeer),
+					},
 				})
 				continue
 			}
@@ -788,6 +920,7 @@ func (m *Manager) streamPeerOnce(ctx context.Context, ps *peerState, certPEM, ke
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set(authpeer.HeaderClientVersion, version.String())
 
 	resp, err := hc.Do(req)
 	if err != nil {

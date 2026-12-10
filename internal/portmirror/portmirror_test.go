@@ -678,3 +678,339 @@ func TestApplyOffsetAndOffsetRangeMirror(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", reply, "offset:hello-offset")
 	}
 }
+
+func TestParseLocalPortQuery(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want int
+	}{
+		{"5173", 5173},
+		{" 5432 ", 5432},
+		{":5173", 5173},
+		{"localhost:5173", 5173},
+		{"LOCALHOST:8080", 8080},
+		{"127.0.0.1:5173", 5173},
+		{"[::1]:5173", 5173},
+	}
+	for _, tc := range valid {
+		got, err := ParseLocalPortQuery(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseLocalPortQuery(%q) = (%d, %v), want (%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"0",
+		"70000",
+		"5000-5999",
+		"15432:5432",
+		"10.0.0.5:5173",
+		"example.com:5173",
+		"abc",
+		"localhost:",
+	}
+	for _, raw := range invalid {
+		if got, err := ParseLocalPortQuery(raw); err == nil {
+			t.Errorf("ParseLocalPortQuery(%q) = (%d, nil), want error", raw, got)
+		}
+	}
+}
+
+func TestResolvePortAndRuleMappings(t *testing.T) {
+	pm := PeerMirrors{
+		Hostname:  "clarks-mbp",
+		Connected: true,
+		Rules: []Rule{
+			{Peer: "mac-studio", StartPort: 5000, EndPort: 5999, LocalPort: 15000},
+			{Peer: "mac-studio", StartPort: 5000, EndPort: 5000, Exclude: true},
+			{Peer: "mac-studio", StartPort: 5432, EndPort: 5432, LocalPort: 25432},
+			{Peer: "mac-studio", StartPort: 41900, EndPort: 41950},
+		},
+		Mirrors: []ActiveMirror{
+			{Peer: "mac-studio", LocalPort: 15173, RemotePort: 5173, Process: "node", Rule: "15000-15999:5000-5999", Status: "mirrored"},
+			{Peer: "mac-studio", LocalPort: 15200, RemotePort: 5200, Process: "python", Rule: "15000-15999:5000-5999", Status: "conflict", Error: "address already in use"},
+			{Peer: "mac-studio", LocalPort: 25432, RemotePort: 5432, Process: "postgres", Rule: "25432:5432", Status: "mirrored"},
+		},
+	}
+
+	// 1. Active mirrored range port -> single active mapping, not duplicated as configured.
+	got := ResolvePort("macbook-pro", "id1", pm, 5173)
+	if len(got) != 1 || got[0].PeerPort != 15173 || got[0].PeerListen != "localhost:15173" || got[0].Status != "mirrored" || !got[0].Active || got[0].Process != "node" {
+		t.Fatalf("ResolvePort(5173) = %+v", got)
+	}
+
+	// 2. Range port not yet listening -> configured mapping with shifted peer_port.
+	got = ResolvePort("macbook-pro", "id1", pm, 5174)
+	if len(got) != 1 || got[0].PeerPort != 15174 || got[0].PeerListen != "localhost:15174" || got[0].Status != "configured" || got[0].Active {
+		t.Fatalf("ResolvePort(5174) = %+v", got)
+	}
+
+	// 3. Excluded port -> excluded status with no peer port.
+	got = ResolvePort("macbook-pro", "id1", pm, 5000)
+	if len(got) != 1 || got[0].Status != "excluded" || got[0].PeerPort != 0 || got[0].Active {
+		t.Fatalf("ResolvePort(5000) = %+v", got)
+	}
+
+	// 4. Conflicted mirror -> conflict status, active=false, error preserved.
+	got = ResolvePort("macbook-pro", "id1", pm, 5200)
+	if len(got) != 1 || got[0].Status != "conflict" || got[0].PeerPort != 15200 || got[0].Active || got[0].Error == "" {
+		t.Fatalf("ResolvePort(5200) = %+v", got)
+	}
+
+	// 5. Port covered by BOTH explicit remap (25432) and offset range (15432) when range isn't bound yet.
+	got = ResolvePort("macbook-pro", "id1", pm, 5432)
+	if len(got) != 2 || got[0].PeerPort != 15432 || got[0].Status != "configured" || got[1].PeerPort != 25432 || got[1].Status != "mirrored" || !got[1].Active {
+		t.Fatalf("ResolvePort(5432) = %+v", got)
+	}
+
+	// 6. Reserved tunneler port inside range -> skipped (not mirrored).
+	got = ResolvePort("macbook-pro", "id1", pm, 41920)
+	if len(got) != 0 {
+		t.Fatalf("ResolvePort(41920) = %+v, want empty", got)
+	}
+
+	// 7. Unmapped port -> empty.
+	got = ResolvePort("macbook-pro", "id1", pm, 8080)
+	if len(got) != 0 {
+		t.Fatalf("ResolvePort(8080) = %+v, want empty", got)
+	}
+
+	// 8. RuleMappings exposes caller-perspective local/peer bounds and offset.
+	rules := RuleMappings("macbook-pro", "id1", pm)
+	if len(rules) != 4 {
+		t.Fatalf("RuleMappings len = %d, want 4: %+v", len(rules), rules)
+	}
+	foundOffsetRange := false
+	for _, rm := range rules {
+		if rm.Type == "range" && rm.LocalStart == 5000 && rm.LocalEnd == 5999 {
+			if rm.PeerStart != 15000 || rm.PeerEnd != 15999 || rm.Offset != 10000 {
+				t.Fatalf("unexpected offset range RuleMapping: %+v", rm)
+			}
+			foundOffsetRange = true
+		}
+	}
+	if !foundOffsetRange {
+		t.Fatalf("missing offset range rule in %+v", rules)
+	}
+}
+
+func TestFetchPeerMirrorsEndToEndIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	studioStore := authpeer.NewStore(filepath.Join(dir, "studio-agent.json"))
+	otherStore := authpeer.NewStore(filepath.Join(dir, "other-agent.json"))
+	mbpStore := authpeer.NewStore(filepath.Join(dir, "mbp-agent.json"))
+	mbpPortsCfg := NewConfigStore(filepath.Join(dir, "mbp-ports.json"))
+	mbpStatePath := filepath.Join(dir, "mbp-ports-state.json")
+
+	// Start Mac Studio's portmirror.Server advertising one listener on simRemote.
+	simRemote := 5173
+	free := allocFreePorts(t, 2)
+	simLocalOnMBP := free[0]
+	otherLocalOnMBP := free[1]
+	offset := simLocalOnMBP - simRemote
+
+	studioPM := &Server{
+		Hostname:              "mac-studio",
+		PollInterval:          40 * time.Millisecond,
+		KeepaliveInterval:     2 * time.Second,
+		DisableContainerWatch: true,
+		ListListeners: func(context.Context) ([]ListenerInfo, error) {
+			return []ListenerInfo{{Port: simRemote, PID: 3001, Process: "vite"}}, nil
+		},
+	}
+	defer studioPM.Close()
+	studioAuth := &authpeer.Server{
+		Store:        studioStore,
+		Hostname:     "mac-studio",
+		DisableAuth:  true,
+		PortsHandler: studioPM,
+	}
+	studioTLS, studioFP, err := studioAuth.TLSConfig(ctx)
+	if err != nil {
+		t.Fatalf("studio TLSConfig: %v", err)
+	}
+	studioLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("studio listen: %v", err)
+	}
+	studioHTTP := &http.Server{Handler: studioAuth.Handler()}
+	go func() { _ = studioHTTP.Serve(tls.NewListener(studioLn, studioTLS)) }()
+	defer studioHTTP.Close()
+
+	// Create Other peer's identity.
+	otherCert, otherKey, otherFP, err := otherStore.EnsureIdentityPEM(ctx, "other-box")
+	if err != nil {
+		t.Fatalf("other EnsureIdentityPEM: %v", err)
+	}
+	studioCert, studioKey, _, err := studioStore.EnsureIdentityPEM(ctx, "mac-studio")
+	if err != nil {
+		t.Fatalf("studio EnsureIdentityPEM: %v", err)
+	}
+
+	// Start MacBook Pro's Manager + Server + authpeer.Server.
+	mbpMgr := &Manager{
+		ConfigStore:           mbpPortsCfg,
+		AuthStore:             mbpStore,
+		StatePath:             mbpStatePath,
+		SelfHostname:          "macbook-pro",
+		ReloadInterval:        30 * time.Millisecond,
+		ConflictRetryInterval: 80 * time.Millisecond,
+	}
+	mbpPM := &Server{
+		Hostname:              "macbook-pro",
+		IgnorePorts:           mbpMgr.BoundPorts,
+		MirrorsForPeer:        mbpMgr.MirrorsForPeer,
+		DisableContainerWatch: true,
+	}
+	defer mbpPM.Close()
+	mbpAuth := &authpeer.Server{
+		Store:        mbpStore,
+		Hostname:     "macbook-pro",
+		DisableAuth:  true,
+		PortsHandler: mbpPM,
+	}
+	mbpTLS, mbpFP, err := mbpAuth.TLSConfig(ctx)
+	if err != nil {
+		t.Fatalf("mbp TLSConfig: %v", err)
+	}
+	mbpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("mbp listen: %v", err)
+	}
+	mbpHTTP := &http.Server{Handler: mbpAuth.Handler()}
+	go func() { _ = mbpHTTP.Serve(tls.NewListener(mbpLn, mbpTLS)) }()
+	defer mbpHTTP.Close()
+
+	// Mutual pairing: MBP <-> Studio, MBP <-> Other.
+	if _, err := studioStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "macbook-pro", Fingerprint: mbpFP, Address: mbpLn.Addr().String()}); err != nil {
+		t.Fatalf("studio AddPeer: %v", err)
+	}
+	if _, err := mbpStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: studioFP, Address: studioLn.Addr().String()}); err != nil {
+		t.Fatalf("mbp AddPeer(studio): %v", err)
+	}
+	if _, err := mbpStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "other-box", Fingerprint: otherFP, Address: "127.0.0.1:1"}); err != nil {
+		t.Fatalf("mbp AddPeer(other): %v", err)
+	}
+
+	// Configure rules on MBP for BOTH mac-studio and other-box.
+	localStart, err := ApplyOffset(simRemote-5, simRemote+5, 0, offset)
+	if err != nil {
+		t.Fatalf("ApplyOffset: %v", err)
+	}
+	if _, err := mbpPortsCfg.AddRules(ctx,
+		Rule{Peer: "mac-studio", StartPort: simRemote - 5, EndPort: simRemote + 5, LocalPort: localStart},
+		Rule{Peer: "mac-studio", StartPort: simRemote - 1, EndPort: simRemote - 1, Exclude: true},
+		Rule{Peer: "other-box", StartPort: 9000, EndPort: 9000, LocalPort: otherLocalOnMBP},
+	); err != nil {
+		t.Fatalf("AddRules: %v", err)
+	}
+
+	mgrDone := make(chan struct{})
+	go func() {
+		defer close(mgrDone)
+		_ = mbpMgr.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-mgrDone
+	}()
+
+	waitForState(t, mbpStatePath, "studio offset port mirrored on mbp", func(s RuntimeState) bool {
+		for _, m := range s.Mirrors {
+			if m.LocalPort == simLocalOnMBP && m.RemotePort == simRemote && m.Status == "mirrored" && m.Process == "vite" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 1. Mac Studio queries MBP's /v1/ports/mirrors -> sees ONLY Mac Studio's rules & mirrors.
+	studioView, err := FetchPeerMirrors(ctx, authpeer.PeerConfig{
+		Address:           mbpLn.Addr().String(),
+		ServerFingerprint: mbpFP,
+		ClientCertPEM:     studioCert,
+		ClientKeyPEM:      studioKey,
+	})
+	if err != nil {
+		t.Fatalf("FetchPeerMirrors(studio): %v", err)
+	}
+	if studioView.Unsupported || !studioView.Connected || studioView.Hostname != "macbook-pro" {
+		t.Fatalf("unexpected studioView header: %+v", studioView)
+	}
+	if len(studioView.Rules) != 2 {
+		t.Fatalf("studioView.Rules len = %d, want 2: %+v", len(studioView.Rules), studioView.Rules)
+	}
+	for _, r := range studioView.Rules {
+		if r.Peer != "mac-studio" {
+			t.Fatalf("studioView leaked rule for %q: %+v", r.Peer, r)
+		}
+	}
+	if len(studioView.Mirrors) != 1 || studioView.Mirrors[0].LocalPort != simLocalOnMBP || studioView.Mirrors[0].RemotePort != simRemote {
+		t.Fatalf("studioView.Mirrors = %+v, want single mirror %d->%d", studioView.Mirrors, simRemote, simLocalOnMBP)
+	}
+
+	// Resolve active port and inactive-in-range port from studioView.
+	activeRes := ResolvePort("macbook-pro", "mbp1", *studioView, simRemote)
+	if len(activeRes) != 1 || activeRes[0].PeerPort != simLocalOnMBP || !activeRes[0].Active || activeRes[0].Process != "vite" {
+		t.Fatalf("ResolvePort(active) = %+v", activeRes)
+	}
+	inactiveRes := ResolvePort("macbook-pro", "mbp1", *studioView, simRemote+1)
+	if len(inactiveRes) != 1 || inactiveRes[0].PeerPort != simLocalOnMBP+1 || inactiveRes[0].Status != "configured" || inactiveRes[0].Active {
+		t.Fatalf("ResolvePort(inactive in range) = %+v", inactiveRes)
+	}
+	excludedRes := ResolvePort("macbook-pro", "mbp1", *studioView, simRemote-1)
+	if len(excludedRes) != 1 || excludedRes[0].Status != "excluded" {
+		t.Fatalf("ResolvePort(excluded) = %+v", excludedRes)
+	}
+
+	// 2. Other-box queries MBP's /v1/ports/mirrors -> sees ONLY other-box's rule/mirror, never mac-studio's!
+	otherView, err := FetchPeerMirrors(ctx, authpeer.PeerConfig{
+		Address:           mbpLn.Addr().String(),
+		ServerFingerprint: mbpFP,
+		ClientCertPEM:     otherCert,
+		ClientKeyPEM:      otherKey,
+	})
+	if err != nil {
+		t.Fatalf("FetchPeerMirrors(other): %v", err)
+	}
+	if len(otherView.Rules) != 1 || otherView.Rules[0].Peer != "other-box" || otherView.Rules[0].StartPort != 9000 {
+		t.Fatalf("otherView.Rules = %+v, want only other-box:9000", otherView.Rules)
+	}
+	for _, m := range otherView.Mirrors {
+		if m.Peer != "other-box" {
+			t.Fatalf("otherView leaked mirror for %q: %+v", m.Peer, m)
+		}
+	}
+
+	// 3. Peer running with --no-ports (PortsHandler == nil) returns Unsupported=true.
+	noPortsStore := authpeer.NewStore(filepath.Join(dir, "noports-agent.json"))
+	noPortsAuth := &authpeer.Server{Store: noPortsStore, Hostname: "old-peer", DisableAuth: true}
+	npTLS, npFP, err := noPortsAuth.TLSConfig(ctx)
+	if err != nil {
+		t.Fatalf("noPorts TLSConfig: %v", err)
+	}
+	if _, err := noPortsStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: studioFP}); err != nil {
+		t.Fatalf("noPorts AddPeer: %v", err)
+	}
+	npLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("noPorts listen: %v", err)
+	}
+	npHTTP := &http.Server{Handler: noPortsAuth.Handler()}
+	go func() { _ = npHTTP.Serve(tls.NewListener(npLn, npTLS)) }()
+	defer npHTTP.Close()
+
+	npView, err := FetchPeerMirrors(ctx, authpeer.PeerConfig{
+		Address:           npLn.Addr().String(),
+		ServerFingerprint: npFP,
+		ClientCertPEM:     studioCert,
+		ClientKeyPEM:      studioKey,
+	})
+	if err != nil || !npView.Unsupported {
+		t.Fatalf("FetchPeerMirrors(--no-ports) = (%+v, %v), want Unsupported=true", npView, err)
+	}
+}
