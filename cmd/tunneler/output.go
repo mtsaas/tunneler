@@ -98,6 +98,12 @@ func classify(err error) (code string, status int) {
 		return "mcp_auth_required", exitNotLoggedIn
 	case errors.As(err, &pe) && pe.peerCode == "mcp_unavailable":
 		return "mcp_unavailable", exitUnavailable
+	case errors.As(err, &pe) && pe.peerCode == "azure_reauth_required":
+		return "azure_reauth_required", exitNotLoggedIn
+	case errors.As(err, &pe) && pe.peerCode == "azure_disabled":
+		return "azure_disabled", exitDenied
+	case errors.As(err, &pe) && pe.peerCode == "azure_unavailable":
+		return "azure_unavailable", exitUnavailable
 	case errors.As(err, new(shareError)):
 		var shareErr shareError
 		errors.As(err, &shareErr)

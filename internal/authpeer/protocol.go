@@ -36,6 +36,9 @@ const (
 	CodeMCPNotFound         = "mcp_not_found"
 	CodeMCPAuthRequired     = "mcp_auth_required"
 	CodeMCPUnavailable      = "mcp_unavailable"
+	CodeAzureDisabled       = "azure_disabled"
+	CodeAzureReauthRequired = "azure_reauth_required"
+	CodeAzureUnavailable    = "azure_unavailable"
 )
 
 // ErrReauthRequired should be returned (or wrapped) by a Server's TokenProvider
@@ -90,6 +93,7 @@ type PeerInfoResponse struct {
 	AuthEnabled     bool   `json:"auth_enabled"`
 	MCPEnabled      bool   `json:"mcp_enabled"`
 	PortsEnabled    bool   `json:"ports_enabled"`
+	AzureEnabled    bool   `json:"azure_enabled,omitempty"`
 	InfoUnsupported bool   `json:"-"`
 }
 

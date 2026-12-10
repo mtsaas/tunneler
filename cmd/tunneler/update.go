@@ -35,7 +35,7 @@ func notifyUpdate(cmd *cobra.Command) {
 		return
 	}
 	path := cmd.CommandPath()
-	if path == "tunneler version" || strings.HasPrefix(path, "tunneler start ") || strings.HasPrefix(path, "tunneler completion ") {
+	if path == "tunneler version" || path == "tunneler az exec" || strings.HasPrefix(path, "tunneler start ") || strings.HasPrefix(path, "tunneler completion ") {
 		return
 	}
 	dir, err := os.UserCacheDir()

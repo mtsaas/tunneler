@@ -59,9 +59,9 @@ func TestServeFlagValidation(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 
 	cases := [][]string{
-		{"serve", "--no-auth", "--no-mcp", "--no-ports"},
-		{"auth", "serve", "--no-auth", "--no-mcp", "--no-ports"},
-		{"serve", "install", "--no-auth", "--no-mcp", "--no-ports"},
+		{"serve", "--no-auth", "--no-mcp", "--no-ports", "--no-azure"},
+		{"auth", "serve", "--no-auth", "--no-mcp", "--no-ports", "--no-azure"},
+		{"serve", "install", "--no-auth", "--no-mcp", "--no-ports", "--no-azure"},
 		{"serve", "install", "--listen", "192.168.1.5"},
 		{"serve", "logs", "-n", "0"},
 	}
