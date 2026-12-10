@@ -367,12 +367,12 @@ func mcpSyncCmd() *cobra.Command {
 		Short: "Configure local AI clients for enrolled MCPs",
 		Long: `Query your paired enrolled machine for all configured MCP servers and write
 ready-to-use entries into your local AI clients (Claude Code, Codex, Cursor,
-and Claude Desktop).
+Claude Desktop, and Antigravity).
 
 Unrelated client settings and your own local MCP servers are preserved.
 Previously synced entries removed on the enrolled machine are pruned.`,
 		Example: `$ tunneler mcp sync
-$ tunneler mcp sync --target claude,codex
+$ tunneler mcp sync --target claude,codex,antigravity
 $ tunneler mcp sync --proxy http://127.0.0.1:41921
 $ tunneler mcp sync --dry-run`,
 		Args: usage(cobra.NoArgs),
@@ -422,7 +422,7 @@ $ tunneler mcp sync --dry-run`,
 					return err
 				}
 				if len(selected) == 0 {
-					return errors.New("no installed AI clients detected (pass --target claude|codex|cursor|claude-desktop or --file <path>)")
+					return errors.New("no installed AI clients detected (pass --target claude|codex|cursor|claude-desktop|antigravity or --file <path>)")
 				}
 				for _, t := range selected {
 					r, err := mcpgateway.SyncToTool(t, resp.Servers, opts)
@@ -458,7 +458,7 @@ $ tunneler mcp sync --dry-run`,
 			return nil
 		},
 	}
-	cmd.Flags().StringSliceVar(&targets, "target", nil, "clients to configure (claude, codex, cursor, claude-desktop); defaults to auto-detected clients")
+	cmd.Flags().StringSliceVar(&targets, "target", nil, "clients to configure (claude, codex, cursor, claude-desktop, antigravity); defaults to auto-detected clients")
 	cmd.Flags().StringVar(&filePath, "file", "", "write synced MCP entries into a specific JSON config file")
 	cmd.Flags().StringVar(&proxyURL, "proxy", "", "point clients at a local \"tunneler mcp proxy\" URL instead of using the stdio shim")
 	cmd.Flags().StringVar(&tunnelerBin, "tunneler-bin", "", "path to the tunneler binary to write in stdio client configs")
@@ -477,12 +477,12 @@ func mcpImportCmd() *cobra.Command {
 		Use:   "import",
 		Short: "Import MCP servers from local AI clients into tunneler",
 		Long: `Import MCP server definitions from Claude Code, Codex, Cursor, Claude Desktop,
-or a JSON file into ~/.config/tunneler/mcp.json so "tunneler serve" shares
-them with your paired machines.
+Antigravity, or a JSON file into ~/.config/tunneler/mcp.json so "tunneler serve"
+shares them with your paired machines.
 
 Changes take effect immediately on a running "tunneler serve".`,
 		Example: `$ tunneler mcp import
-$ tunneler mcp import --from claude,codex
+$ tunneler mcp import --from claude,codex,antigravity
 $ tunneler mcp import --file ./mcp.json`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -516,7 +516,7 @@ $ tunneler mcp import --file ./mcp.json`,
 					return err
 				}
 				if len(selected) == 0 {
-					return errors.New("no AI client configs found to import (pass --from claude|codex|cursor|claude-desktop or --file <path>)")
+					return errors.New("no AI client configs found to import (pass --from claude|codex|cursor|claude-desktop|antigravity or --file <path>)")
 				}
 				for _, t := range selected {
 					imp, err := mcpgateway.ImportFromTool(t)
@@ -617,7 +617,7 @@ $ tunneler mcp import --file ./mcp.json`,
 			return nil
 		},
 	}
-	cmd.Flags().StringSliceVar(&fromTools, "from", nil, "clients to import from (claude, codex, cursor, claude-desktop); defaults to all detected configs")
+	cmd.Flags().StringSliceVar(&fromTools, "from", nil, "clients to import from (claude, codex, cursor, claude-desktop, antigravity); defaults to all detected configs")
 	cmd.Flags().StringVar(&filePath, "file", "", "import MCP servers from a specific JSON file")
 	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "replace existing entries in mcp.json with the same name")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview what would be imported without writing mcp.json")
@@ -885,13 +885,15 @@ func selectTools(known []mcpgateway.ToolInfo, requested []string, forImport bool
 	seen := map[string]bool{}
 	var out []mcpgateway.ToolInfo
 	for _, raw := range requested {
-		t, ok := mcpgateway.FindTool(known, raw)
-		if !ok {
-			return nil, usageError{fmt.Errorf("unknown client %q (choose from: claude, codex, cursor, claude-desktop)", raw)}
+		matches := mcpgateway.FindTools(known, raw)
+		if len(matches) == 0 {
+			return nil, usageError{fmt.Errorf("unknown client %q (choose from: claude, codex, cursor, claude-desktop, antigravity)", raw)}
 		}
-		if !seen[t.ID] {
-			seen[t.ID] = true
-			out = append(out, t)
+		for _, t := range matches {
+			if !seen[t.ConfigPath] {
+				seen[t.ConfigPath] = true
+				out = append(out, t)
+			}
 		}
 	}
 	return out, nil
