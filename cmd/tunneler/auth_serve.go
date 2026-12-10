@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
+	"github.com/mtsaas/tunneler/internal/azurepeer"
 	"github.com/mtsaas/tunneler/internal/mcpgateway"
 	"github.com/mtsaas/tunneler/internal/portmirror"
 	"github.com/mtsaas/tunneler/internal/service"
@@ -71,6 +72,7 @@ type serveOptions struct {
 	noAuth            bool
 	noMCP             bool
 	noPorts           bool
+	noAzure           bool
 	logFile           string
 	verbose           bool
 }
@@ -88,17 +90,18 @@ func newServeCmd(asAuthSubcommand bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Serve auth, MCP, and port mirrors over Tailscale",
-		Long: `Serve short-lived ID tokens, MCP servers, and localhost port mirroring to paired machines over your Tailnet.
+		Short: "Serve auth, Azure, MCP, and ports over Tailscale",
+		Long: `Serve short-lived ID tokens, Azure CLI access tokens, MCP servers, and localhost port mirroring to paired machines over your Tailnet.
 
 Run "tunneler serve install" on each machine you want to link, then pair once
 with "tunneler serve pair" + "tunneler auth login --via". That single mutual
-pairing enables auth delegation, MCP sharing ("tunneler mcp"), and localhost
-TCP port mirroring ("tunneler ports") across both machines.
+pairing enables auth delegation, Azure CLI login sharing ("tunneler az"),
+MCP sharing ("tunneler mcp"), and localhost TCP port mirroring ("tunneler ports")
+across both machines.
 
 On machines that use a peer-delegated login ("tunneler auth login --via"),
-ID token serving is automatically disabled while port mirroring and MCP remain
-active.
+ID token and Azure CLI token serving are automatically disabled while port
+mirroring and MCP remain active.
 
 By default this server listens only on this machine's Tailscale IP and requires
 mutual TLS with pinned Ed25519 keys. First-time peers are approved either
@@ -128,6 +131,7 @@ $ tunneler serve revoke mac-studio`,
 	cmd.Flags().BoolVar(&opts.noAuth, "no-auth", false, "disable ID token serving")
 	cmd.Flags().BoolVar(&opts.noMCP, "no-mcp", false, "disable MCP server gateway")
 	cmd.Flags().BoolVar(&opts.noPorts, "no-ports", false, "disable localhost port mirroring")
+	cmd.Flags().BoolVar(&opts.noAzure, "no-azure", false, "disable Azure CLI access token serving")
 	cmd.Flags().StringVar(&opts.logFile, "log-file", "", "append server output and logs to this file")
 
 	cmd.AddCommand(
@@ -170,8 +174,8 @@ func adoptLegacyPeerState(ctx context.Context, store *authpeer.Store, c *client)
 }
 
 func runServe(ctx context.Context, opts serveOptions) (retErr error) {
-	if opts.noAuth && opts.noMCP && opts.noPorts {
-		return usageError{errors.New("--no-auth, --no-mcp, and --no-ports cannot all be used together")}
+	if opts.noAuth && opts.noMCP && opts.noPorts && opts.noAzure {
+		return usageError{errors.New("--no-auth, --no-mcp, --no-ports, and --no-azure cannot all be used together")}
 	}
 	if opts.logFile != "" {
 		if err := os.MkdirAll(filepath.Dir(opts.logFile), 0o755); err != nil {
@@ -222,6 +226,10 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	c, clientErr := loadClient()
 	if clientErr == nil {
 		adoptLegacyPeerState(ctx, store, c)
+		if c.state.Peer.Address != "" && !opts.noAzure {
+			opts.noAzure = true
+			log.Info("Azure CLI token serving disabled automatically (this machine uses a peer-delegated login)")
+		}
 	}
 	if !opts.noAuth {
 		if clientErr != nil {
@@ -327,6 +335,14 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	if pmSrv != nil {
 		srv.PortsHandler = pmSrv
 	}
+	var azSrv *azurepeer.Server
+	if !opts.noAzure {
+		azSrv = &azurepeer.Server{
+			Hostname: addrInfo.DisplayHost,
+			Log:      log,
+		}
+		srv.AzureHandler = azSrv
+	}
 	if !opts.noAuth {
 		srv.CurrentServer = func(context.Context) (string, error) {
 			fresh, err := loadClient()
@@ -398,6 +414,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	if mcpGW != nil {
 		mcpGW.Hostname = addrInfo.DisplayHost
 	}
+	if azSrv != nil {
+		azSrv.Hostname = addrInfo.DisplayHost
+	}
 
 	mcpNames := []string{}
 	mcpSummary := "disabled (--no-mcp)"
@@ -451,6 +470,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	if !opts.noAuth {
 		enabledServices = append(enabledServices, "auth")
 	}
+	if !opts.noAzure {
+		enabledServices = append(enabledServices, "azure")
+	}
 	if !opts.noMCP {
 		enabledServices = append(enabledServices, "MCP")
 	}
@@ -466,6 +488,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		if !loggedIn {
 			details.WriteString("  Login:        not logged in yet (run \"tunneler auth login\" in another terminal)\n")
 		}
+	}
+	if !opts.noAzure {
+		details.WriteString("  Azure CLI:    enabled (set up peers with \"tunneler az setup\")\n")
 	}
 	if !opts.noMCP {
 		fmt.Fprintf(&details, "  MCP servers:  %s\n", mcpSummary)
@@ -490,6 +515,7 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		"server":             coordServer,
 		"logged_in":          loggedIn,
 		"auth_enabled":       !opts.noAuth,
+		"azure_enabled":      !opts.noAzure,
 		"mcp_enabled":        !opts.noMCP,
 		"ports_enabled":      !opts.noPorts,
 		"port_rules":         portRuleCount,
@@ -718,6 +744,9 @@ func probePeers(ctx context.Context, store *authpeer.Store, peers []authpeer.Tru
 			if info.AuthEnabled {
 				svcs = append(svcs, "auth")
 			}
+			if info.AzureEnabled {
+				svcs = append(svcs, "azure")
+			}
 			if info.MCPEnabled {
 				svcs = append(svcs, "mcp")
 			}
@@ -811,7 +840,7 @@ func serveRevokeCmd() *cobra.Command {
 			result(map[string]any{
 				"event": "revoked",
 				"peer":  removed,
-			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens, access MCP servers, or mirror ports.", printable(removed.Name), printable(removed.ID)))
+			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens, access Azure CLI tokens, use MCP servers, or mirror ports.", printable(removed.Name), printable(removed.ID)))
 			return nil
 		},
 	}
@@ -823,6 +852,7 @@ func serveInstallCmd() *cobra.Command {
 	var noAuth bool
 	var noMCP bool
 	var noPorts bool
+	var noAzure bool
 	var binaryPath string
 
 	cmd := &cobra.Command{
@@ -837,15 +867,16 @@ Task Scheduler logon task (no administrator rights required) running headlessly
 with logs in %LOCALAPPDATA%\tunneler\serve.log.
 
 The background service runs non-interactively ("--no-interactive") and inherits
-your current PATH so stdio MCP servers (npx, uvx, Homebrew tools, etc.) work
-just like in your shell. Pair new machines anytime with "tunneler serve pair".`,
+your current PATH so stdio MCP servers (npx, uvx, Homebrew tools, etc.) and
+Azure CLI (az) work just like in your shell. Pair new machines anytime with
+"tunneler serve pair".`,
 		Example: `$ tunneler serve install
 $ tunneler serve install --no-auth
 $ tunneler serve install --listen 100.64.0.10:41920`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if noAuth && noMCP && noPorts {
-				return usageError{errors.New("--no-auth, --no-mcp, and --no-ports cannot all be used together")}
+			if noAuth && noMCP && noPorts && noAzure {
+				return usageError{errors.New("--no-auth, --no-mcp, --no-ports, and --no-azure cannot all be used together")}
 			}
 			if listenAddr != "" {
 				var err error
@@ -879,6 +910,9 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 			if noPorts {
 				args = append(args, "--no-ports")
 			}
+			if noAzure {
+				args = append(args, "--no-azure")
+			}
 
 			env := captureServiceEnv()
 			st, err := service.Install(cmd.Context(), service.Spec{
@@ -899,6 +933,7 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 				"status": st,
 				"args":   args,
 				"auth":   !noAuth,
+				"azure":  !noAzure,
 				"mcp":    !noMCP,
 				"ports":  !noPorts,
 			}, fmt.Sprintf(
@@ -920,6 +955,7 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "disable ID token serving")
 	cmd.Flags().BoolVar(&noMCP, "no-mcp", false, "disable MCP server gateway")
 	cmd.Flags().BoolVar(&noPorts, "no-ports", false, "disable localhost port mirroring")
+	cmd.Flags().BoolVar(&noAzure, "no-azure", false, "disable Azure CLI access token serving")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "path to the tunneler binary to run (default: current executable)")
 	return cmd
 }
@@ -1154,7 +1190,7 @@ func isEphemeralBuildBinary(path string) bool {
 
 func captureServiceEnv() map[string]string {
 	env := make(map[string]string)
-	for _, key := range []string{"PATH", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TUNNELER_SERVER"} {
+	for _, key := range []string{"PATH", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TUNNELER_SERVER", "AZURE_CONFIG_DIR"} {
 		if v := os.Getenv(key); v != "" {
 			env[key] = v
 		}

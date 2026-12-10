@@ -69,6 +69,10 @@ type Server struct {
 	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
 	PortsHandler http.Handler
 
+	// AzureHandler, if non-nil, handles all requests under /v1/azure/ after the
+	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
+	AzureHandler http.Handler
+
 	// DisableAuth, if true, disables ID token issuance on /v1/token and allows
 	// pairing without a configured coordinator (for MCP-only / port-mirror serving).
 	DisableAuth bool
@@ -120,7 +124,7 @@ func (s *Server) TLSConfig(ctx context.Context) (*tls.Config, string, error) {
 	}, fp, nil
 }
 
-// Handler returns the HTTP API of the peer server (auth, info, MCP, and port mirroring).
+// Handler returns the HTTP API of the peer server (auth, info, MCP, port mirroring, and Azure tokens).
 func (s *Server) Handler() http.Handler {
 	s.init()
 	mux := http.NewServeMux()
@@ -132,6 +136,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.PortsHandler != nil {
 		mux.Handle("/v1/ports/", s.RequirePeer(s.PortsHandler))
+	}
+	if s.AzureHandler != nil {
+		mux.Handle("/v1/azure/", s.RequirePeer(s.AzureHandler))
 	}
 	return mux
 }
@@ -149,6 +156,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 		AuthEnabled:  !s.DisableAuth,
 		MCPEnabled:   s.MCPHandler != nil,
 		PortsEnabled: s.PortsHandler != nil,
+		AzureEnabled: s.AzureHandler != nil,
 	})
 }
 

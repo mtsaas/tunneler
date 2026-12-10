@@ -19,8 +19,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Known before flags are parsed, so that even a flag error is reported
-	// in the format that was asked for.
-	for i, arg := range os.Args {
+	// in the format that was asked for. Stop at "--" so flags belonging to a
+	// wrapped command (like "tunneler az exec -- account show -o json") are not
+	// mistaken for tunneler's own output flag.
+	for i := 1; i < len(os.Args); i++ {
+		arg := os.Args[i]
+		if arg == "--" {
+			break
+		}
+		if i == 2 && os.Args[1] == "az" && arg == "exec" {
+			break
+		}
 		if arg == "--output=json" || arg == "-o=json" || arg == "-ojson" ||
 			(arg == "--output" || arg == "-o") && i+1 < len(os.Args) && os.Args[i+1] == "json" {
 			outputJSON = true
@@ -82,6 +91,7 @@ $ tunneler help agents`
 		config,
 		connect,
 		serveCmd(),
+		azCmd(),
 		mcpCmd(),
 		portsCmd(),
 		shareCmd(),
