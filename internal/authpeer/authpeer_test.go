@@ -755,3 +755,115 @@ func TestStoreImportIdentityAndResolvePeer(t *testing.T) {
 		t.Errorf("ReachableAddress fallback to TailscaleNode = %q, want mac-studio.tail123.ts.net:41920", got)
 	}
 }
+
+func TestFetchInfoAndClientVersion(t *testing.T) {
+	ctx := t.Context()
+	store := NewStore(filepath.Join(t.TempDir(), "agent.json"))
+	srv := &Server{
+		Store:    store,
+		Hostname: "mac-studio",
+		Version:  "v1.2.3-test",
+		CurrentServer: func(context.Context) (string, error) {
+			return "https://tunneler.example.com", nil
+		},
+		TokenProvider: func(context.Context) (string, string, time.Time, error) {
+			return "https://tunneler.example.com", "id-token-test", time.Now().Add(time.Hour), nil
+		},
+		MCPHandler:   http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
+		PortsHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
+	}
+	addr, fp := startTestAgent(t, srv)
+
+	// Pair a client.
+	code, _, _, err := store.CreatePairingCode(ctx, "mac-studio", "macbook", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("CreatePairingCode: %v", err)
+	}
+	res, err := Pair(ctx, PairOptions{
+		Address:                   addr,
+		ExpectedServerFingerprint: fp,
+		Code:                      code,
+		Name:                      "macbook",
+		Hostname:                  "macbook",
+	})
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+
+	peerCfg := PeerConfig{
+		Address:           addr,
+		ServerFingerprint: res.ServerFingerprint,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	}
+
+	// FetchInfo returns live version, OS/Arch, and enabled services.
+	info, err := FetchInfo(ctx, peerCfg)
+	if err != nil {
+		t.Fatalf("FetchInfo: %v", err)
+	}
+	if info.InfoUnsupported {
+		t.Fatal("expected InfoUnsupported=false")
+	}
+	if info.Hostname != "mac-studio" || info.Version != "v1.2.3-test" {
+		t.Fatalf("unexpected info: %+v", info)
+	}
+	if info.OS != runtime.GOOS || info.Arch != runtime.GOARCH {
+		t.Fatalf("unexpected os/arch: got %s/%s want %s/%s", info.OS, info.Arch, runtime.GOOS, runtime.GOARCH)
+	}
+	if !info.AuthEnabled || !info.MCPEnabled || !info.PortsEnabled {
+		t.Fatalf("expected all services enabled, got %+v", info)
+	}
+
+	// Server should have recorded the caller's X-Tunneler-Version header.
+	peers, err := store.ListPeers(ctx)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("ListPeers: %v (%d)", err, len(peers))
+	}
+	if peers[0].Version == "" {
+		t.Fatalf("expected peer Version to be recorded from X-Tunneler-Version, got empty")
+	}
+
+	// Revoking the peer causes FetchInfo to return CodePeerRevoked.
+	if _, err := store.RevokePeer(ctx, peers[0].ID); err != nil {
+		t.Fatalf("RevokePeer: %v", err)
+	}
+	_, err = FetchInfo(ctx, peerCfg)
+	var ae *AgentError
+	if !errors.As(err, &ae) || ae.Code != CodePeerRevoked {
+		t.Fatalf("FetchInfo after revoke = %v, want AgentError(%q)", err, CodePeerRevoked)
+	}
+
+	// Older peer without /v1/info returns HTTP 404 -> InfoUnsupported=true, err=nil.
+	oldStore := NewStore(filepath.Join(t.TempDir(), "old-agent.json"))
+	oldSrv := &Server{Store: oldStore, Hostname: "legacy-peer"}
+	oldTLS, oldFP, err := oldSrv.TLSConfig(ctx)
+	if err != nil {
+		t.Fatalf("old TLSConfig: %v", err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", oldTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	oldHTTP := &http.Server{
+		Handler:           http.NotFoundHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go oldHTTP.Serve(ln)
+	t.Cleanup(func() {
+		oldHTTP.Close()
+		ln.Close()
+	})
+	oldInfo, err := FetchInfo(ctx, PeerConfig{
+		Address:           ln.Addr().String(),
+		ServerFingerprint: oldFP,
+		ClientCertPEM:     res.ClientCertPEM,
+		ClientKeyPEM:      res.ClientKeyPEM,
+	})
+	if err != nil {
+		t.Fatalf("FetchInfo against 404 older peer: %v", err)
+	}
+	if !oldInfo.InfoUnsupported {
+		t.Fatalf("expected InfoUnsupported=true for 404 older peer, got %+v", oldInfo)
+	}
+}

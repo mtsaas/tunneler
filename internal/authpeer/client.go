@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 // PeerConfig holds the client-side mutual-TLS material pinned to an enrolled
@@ -145,6 +147,7 @@ func Pair(ctx context.Context, opts PairOptions) (*PairResult, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(headerClientVersion, version.String())
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -219,6 +222,49 @@ func NewPeerTransport(peer PeerConfig) (*http.Transport, string, error) {
 	}, addr, nil
 }
 
+// FetchInfo probes a paired peer's GET /v1/info endpoint over pinned mutual TLS
+// to verify connectivity and inspect its running version and enabled services.
+// If the peer runs an older version without /v1/info (HTTP 404), FetchInfo
+// succeeds with InfoUnsupported=true so callers still know the peer is online.
+func FetchInfo(ctx context.Context, peer PeerConfig) (*PeerInfoResponse, error) {
+	tr, addr, err := NewPeerTransport(peer)
+	if err != nil {
+		return nil, err
+	}
+	tr.TLSHandshakeTimeout = 3 * time.Second
+	tr.ResponseHeaderTimeout = 3 * time.Second
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathInfo, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(headerClientVersion, version.String())
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return &PeerInfoResponse{InfoUnsupported: true}, nil
+	}
+	if resp.StatusCode >= 300 {
+		return nil, DecodeAgentError(resp.StatusCode, resp.Body)
+	}
+	var out PeerInfoResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode peer info response: %w", err)
+	}
+	return &out, nil
+}
+
 // FetchToken requests a fresh short-lived ID token from a previously paired
 // auth agent using pinned mutual TLS.
 func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenResponse, error) {
@@ -245,6 +291,7 @@ func FetchToken(ctx context.Context, peer PeerConfig, serverURL string) (*TokenR
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(headerClientVersion, version.String())
 
 	resp, err := hc.Do(req)
 	if err != nil {

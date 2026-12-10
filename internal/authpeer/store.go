@@ -25,6 +25,7 @@ type TrustedPeer struct {
 	Name          string    `json:"name"`
 	Fingerprint   string    `json:"fingerprint"`
 	Address       string    `json:"address,omitempty"`
+	Version       string    `json:"version,omitempty"`
 	Hostname      string    `json:"hostname,omitempty"`
 	Username      string    `json:"username,omitempty"`
 	TailscaleNode string    `json:"tailscale_node,omitempty"`
@@ -270,6 +271,9 @@ func (s *Store) AddPeer(ctx context.Context, peer TrustedPeer) (TrustedPeer, err
 			if peer.Address == "" {
 				peer.Address = prev.Address
 			}
+			if peer.Version == "" {
+				peer.Version = prev.Version
+			}
 			if peer.TailscaleNode == "" {
 				peer.TailscaleNode = prev.TailscaleNode
 			}
@@ -298,12 +302,18 @@ func (s *Store) AddPeer(ctx context.Context, peer TrustedPeer) (TrustedPeer, err
 
 // TouchPeer updates LastUsedAt for an approved peer.
 func (s *Store) TouchPeer(ctx context.Context, fingerprint string) error {
-	return s.TouchPeerWithAddress(ctx, fingerprint, "")
+	return s.TouchPeerMetadata(ctx, fingerprint, "", "")
 }
 
 // TouchPeerWithAddress updates LastUsedAt for an approved peer and backfills
 // Address when it is currently empty and inferredAddress is non-empty.
 func (s *Store) TouchPeerWithAddress(ctx context.Context, fingerprint, inferredAddress string) error {
+	return s.TouchPeerMetadata(ctx, fingerprint, inferredAddress, "")
+}
+
+// TouchPeerMetadata updates LastUsedAt for an approved peer, backfills Address
+// when currently empty, and updates Version when observedVersion is non-empty.
+func (s *Store) TouchPeerMetadata(ctx context.Context, fingerprint, inferredAddress, observedVersion string) error {
 	unlock, err := lockStateFile(ctx, s.path)
 	if err != nil {
 		return err
@@ -319,6 +329,9 @@ func (s *Store) TouchPeerWithAddress(ctx context.Context, fingerprint, inferredA
 			state.Peers[i].LastUsedAt = s.currentTime()
 			if state.Peers[i].Address == "" && strings.TrimSpace(inferredAddress) != "" {
 				state.Peers[i].Address = strings.TrimSpace(inferredAddress)
+			}
+			if v := strings.TrimSpace(observedVersion); v != "" {
+				state.Peers[i].Version = v
 			}
 			return writeAgentState(s.path, &state)
 		}

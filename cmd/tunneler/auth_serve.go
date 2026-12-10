@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/mtsaas/tunneler/internal/mcpgateway"
 	"github.com/mtsaas/tunneler/internal/portmirror"
 	"github.com/mtsaas/tunneler/internal/service"
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 func agentStatePath() (string, error) {
@@ -628,8 +630,117 @@ pinned certificate fingerprint, and a single-use secret code.`,
 	return cmd
 }
 
+const peerProbeTimeout = 2 * time.Second
+
+type peerStatusEntry struct {
+	authpeer.TrustedPeer
+	Connected bool     `json:"connected"`
+	Status    string   `json:"status"` // "connected", "offline", "revoked", "no-address", "paired"
+	OS        string   `json:"os,omitempty"`
+	Arch      string   `json:"arch,omitempty"`
+	Services  []string `json:"services,omitempty"`
+	LatencyMs int64    `json:"latency_ms,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
+func probePeers(ctx context.Context, store *authpeer.Store, peers []authpeer.TrustedPeer, probe bool) ([]peerStatusEntry, int) {
+	entries := make([]peerStatusEntry, len(peers))
+	for i, p := range peers {
+		status := "paired"
+		if probe && p.ReachableAddress() == "" {
+			status = "no-address"
+		}
+		entries[i] = peerStatusEntry{
+			TrustedPeer: p,
+			Status:      status,
+		}
+	}
+	if !probe || len(peers) == 0 || store == nil {
+		return entries, 0
+	}
+
+	localHost, _ := os.Hostname()
+	certPEM, keyPEM, _, idErr := store.EnsureIdentityPEM(ctx, localHost)
+
+	var wg sync.WaitGroup
+	for i := range entries {
+		addr := entries[i].ReachableAddress()
+		if addr == "" {
+			entries[i].Status = "no-address"
+			continue
+		}
+		if idErr != nil {
+			entries[i].Status = "offline"
+			entries[i].Error = idErr.Error()
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, peerAddr, serverFP string) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, peerProbeTimeout)
+			defer cancel()
+
+			start := time.Now()
+			info, err := authpeer.FetchInfo(probeCtx, authpeer.PeerConfig{
+				Address:           peerAddr,
+				ServerFingerprint: serverFP,
+				ClientCertPEM:     certPEM,
+				ClientKeyPEM:      keyPEM,
+			})
+			elapsedMs := time.Since(start).Milliseconds()
+			if err != nil {
+				var ae *authpeer.AgentError
+				if errors.As(err, &ae) && ae.Code == authpeer.CodePeerRevoked {
+					entries[idx].Status = "revoked"
+					entries[idx].Error = ae.Message
+				} else {
+					entries[idx].Status = "offline"
+					entries[idx].Error = err.Error()
+				}
+				return
+			}
+
+			entries[idx].Connected = true
+			entries[idx].Status = "connected"
+			entries[idx].LatencyMs = elapsedMs
+			if info.InfoUnsupported {
+				if entries[idx].Version == "" {
+					entries[idx].Version = "older"
+				}
+				return
+			}
+			if info.Version != "" {
+				entries[idx].Version = info.Version
+			}
+			entries[idx].OS = info.OS
+			entries[idx].Arch = info.Arch
+			var svcs []string
+			if info.AuthEnabled {
+				svcs = append(svcs, "auth")
+			}
+			if info.MCPEnabled {
+				svcs = append(svcs, "mcp")
+			}
+			if info.PortsEnabled {
+				svcs = append(svcs, "ports")
+			}
+			entries[idx].Services = svcs
+		}(i, addr, entries[i].Fingerprint)
+	}
+	wg.Wait()
+
+	connected := 0
+	for _, e := range entries {
+		if e.Connected {
+			connected++
+		}
+	}
+	return entries, connected
+}
+
 func servePeersCmd() *cobra.Command {
-	return &cobra.Command{
+	var noProbe bool
+	cmd := &cobra.Command{
 		Use:   "peers",
 		Short: "List machines paired with this machine",
 		Args:  usage(cobra.NoArgs),
@@ -646,41 +757,41 @@ func servePeersCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			entries, _ := probePeers(cmd.Context(), store, peers, !noProbe)
 			if outputJSON {
-				if peers == nil {
-					peers = []authpeer.TrustedPeer{}
+				if entries == nil {
+					entries = []peerStatusEntry{}
 				}
-				result(peers, "")
+				result(entries, "")
 				return nil
 			}
-			if len(peers) == 0 {
+			if len(entries) == 0 {
 				fmt.Println("No paired machines.")
 				return nil
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-			fmt.Fprintln(w, "ID\tNAME\tADDRESS\tUSER@HOST\tTAILSCALE\tLAST USED")
-			for _, p := range peers {
-				userHost := p.Hostname
-				if p.Username != "" && p.Hostname != "" {
-					userHost = p.Username + "@" + p.Hostname
-				}
-				addr := p.ReachableAddress()
-				ts := p.TailscaleNode
-				if ts == "" {
-					ts = "-"
+			fmt.Fprintln(w, "ID\tNAME\tSTATUS\tVERSION\tSERVICES\tADDRESS\tLAST USED")
+			for _, e := range entries {
+				addr := e.ReachableAddress()
+				svcs := "-"
+				if len(e.Services) > 0 {
+					svcs = strings.Join(e.Services, ",")
 				}
 				lastUsed := "-"
-				if !p.LastUsedAt.IsZero() {
-					lastUsed = p.LastUsedAt.Local().Format(time.DateTime)
+				if !e.LastUsedAt.IsZero() {
+					lastUsed = e.LastUsedAt.Local().Format(time.DateTime)
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					printable(p.ID), printable(p.Name), printable(orDash(addr)),
-					printable(orDash(userHost)), printable(ts), lastUsed)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					printable(e.ID), printable(e.Name), printable(e.Status),
+					printable(orDash(e.Version)), printable(svcs),
+					printable(orDash(addr)), lastUsed)
 			}
 			w.Flush()
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noProbe, "no-probe", false, "skip live connectivity and version checks against paired peers")
+	return cmd
 }
 
 func serveRevokeCmd() *cobra.Command {
@@ -834,7 +945,8 @@ func serveUninstallCmd() *cobra.Command {
 }
 
 func serveStatusCmd() *cobra.Command {
-	return &cobra.Command{
+	var noProbe bool
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show background service status",
 		Args:  usage(cobra.NoArgs),
@@ -843,16 +955,22 @@ func serveStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			peerCount := 0
+			var peerEntries []peerStatusEntry
+			connectedPeers := 0
 			if storePath, err := agentStatePath(); err == nil {
 				store := authpeer.NewStore(storePath)
 				if c, err := loadClient(); err == nil {
 					adoptLegacyPeerState(cmd.Context(), store, c)
 				}
 				if peers, err := store.ListPeers(cmd.Context()); err == nil {
-					peerCount = len(peers)
+					peerEntries, connectedPeers = probePeers(cmd.Context(), store, peers, !noProbe)
 				}
 			}
+			if peerEntries == nil {
+				peerEntries = []peerStatusEntry{}
+			}
+			peerCount := len(peerEntries)
+
 			mcpCount := 0
 			if cfgPath, err := mcpConfigPath(); err == nil {
 				if cfg, err := mcpgateway.NewConfigStore(cfgPath).Load(cmd.Context()); err == nil {
@@ -876,6 +994,7 @@ func serveStatusCmd() *cobra.Command {
 				}
 			}
 
+			localVersion := version.String()
 			stateLine := st.State
 			if st.Running && st.PID > 0 {
 				stateLine = fmt.Sprintf("running (pid %d)", st.PID)
@@ -883,27 +1002,56 @@ func serveStatusCmd() *cobra.Command {
 				stateLine = "not installed (run \"tunneler serve install\" to set up)"
 			}
 
+			peersSummary := fmt.Sprintf("%d", peerCount)
+			if peerCount > 0 && !noProbe {
+				peersSummary = fmt.Sprintf("%d (%d connected)", peerCount, connectedPeers)
+			}
+
 			var b strings.Builder
 			fmt.Fprintf(&b, "Service (%s): %s\n", st.Platform, stateLine)
+			fmt.Fprintf(&b, "  Version:       %s\n", printable(localVersion))
 			if st.Installed {
 				fmt.Fprintf(&b, "  Binary:        %s\n", printable(orDash(st.BinaryPath)))
 				fmt.Fprintf(&b, "  Config:        %s\n", printable(st.ConfigPath))
 				fmt.Fprintf(&b, "  Logs:          %s\n", printable(st.LogPath))
 			}
-			fmt.Fprintf(&b, "  Paired peers:  %d\n", peerCount)
+			fmt.Fprintf(&b, "  Paired peers:  %s\n", peersSummary)
 			fmt.Fprintf(&b, "  MCP servers:   %d\n", mcpCount)
 			fmt.Fprintf(&b, "  Port mirrors:  %d active (%d rule(s))", activeMirrorCount, portRuleCount)
 
+			if len(peerEntries) > 0 {
+				b.WriteString("\n\nPEERS\n")
+				var tbl strings.Builder
+				w := tabwriter.NewWriter(&tbl, 0, 0, 3, ' ', 0)
+				fmt.Fprintln(w, "NAME\tSTATUS\tVERSION\tSERVICES\tADDRESS")
+				for _, e := range peerEntries {
+					svcs := "-"
+					if len(e.Services) > 0 {
+						svcs = strings.Join(e.Services, ",")
+					}
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+						printable(e.Name), printable(e.Status), printable(orDash(e.Version)),
+						printable(svcs), printable(orDash(e.ReachableAddress())))
+				}
+				w.Flush()
+				b.WriteString(strings.TrimRight(tbl.String(), "\n"))
+			}
+
 			result(map[string]any{
-				"service":      st,
-				"paired_peers": peerCount,
-				"mcp_servers":  mcpCount,
-				"port_rules":   portRuleCount,
-				"port_mirrors": activeMirrorCount,
+				"version":         localVersion,
+				"service":         st,
+				"paired_peers":    peerCount,
+				"connected_peers": connectedPeers,
+				"peers":           peerEntries,
+				"mcp_servers":     mcpCount,
+				"port_rules":      portRuleCount,
+				"port_mirrors":    activeMirrorCount,
 			}, b.String())
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noProbe, "no-probe", false, "skip live connectivity and version checks against paired peers")
+	return cmd
 }
 
 func serveRestartCmd() *cobra.Command {

@@ -11,10 +11,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 const (
@@ -39,6 +42,7 @@ type ApprovalRequest struct {
 type Server struct {
 	Store    *Store
 	Hostname string
+	Version  string
 	Log      *slog.Logger
 
 	// CurrentServer returns the enrolled machine's configured coordinator URL.
@@ -116,12 +120,13 @@ func (s *Server) TLSConfig(ctx context.Context) (*tls.Config, string, error) {
 	}, fp, nil
 }
 
-// Handler returns the HTTP API of the peer server (auth, MCP, and port mirroring).
+// Handler returns the HTTP API of the peer server (auth, info, MCP, and port mirroring).
 func (s *Server) Handler() http.Handler {
 	s.init()
 	mux := http.NewServeMux()
 	mux.HandleFunc(routePair, s.handlePair)
 	mux.HandleFunc(routeToken, s.handleToken)
+	mux.Handle(routeInfo, s.RequirePeer(http.HandlerFunc(s.handleInfo)))
 	if s.MCPHandler != nil {
 		mux.Handle("/v1/mcp/", s.RequirePeer(s.MCPHandler))
 	}
@@ -129,6 +134,22 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/v1/ports/", s.RequirePeer(s.PortsHandler))
 	}
 	return mux
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
+	v := strings.TrimSpace(s.Version)
+	if v == "" {
+		v = version.String()
+	}
+	writeJSON(w, http.StatusOK, PeerInfoResponse{
+		Hostname:     s.hostLabel(),
+		Version:      v,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		AuthEnabled:  !s.DisableAuth,
+		MCPEnabled:   s.MCPHandler != nil,
+		PortsEnabled: s.PortsHandler != nil,
+	})
 }
 
 // RequirePeer wraps next so only mutually-authenticated paired peers in Store
@@ -155,9 +176,13 @@ func (s *Server) RequirePeer(next http.Handler) http.Handler {
 		if peer.Address == "" {
 			inferredAddr = resolvePeerAddress("", nil, r.RemoteAddr)
 		}
-		_ = s.Store.TouchPeerWithAddress(r.Context(), clientFP, inferredAddr)
+		clientVer := sanitizeLabel(r.Header.Get(headerClientVersion), 64)
+		_ = s.Store.TouchPeerMetadata(r.Context(), clientFP, inferredAddr, clientVer)
 		if peer.Address == "" && inferredAddr != "" {
 			peer.Address = inferredAddr
+		}
+		if clientVer != "" {
+			peer.Version = clientVer
 		}
 		ctx := context.WithValue(r.Context(), peerContextKey{}, peer)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -334,6 +359,7 @@ func (s *Server) authorizeNewPeer(w http.ResponseWriter, r *http.Request, client
 		Name:        name,
 		Fingerprint: clientFP,
 		Address:     resolvePeerAddress(req.Address, whois, r.RemoteAddr),
+		Version:     sanitizeLabel(r.Header.Get(headerClientVersion), 64),
 		Hostname:    hostname,
 		Username:    username,
 	}
@@ -420,7 +446,8 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if peer.Address == "" {
 		inferredAddr = resolvePeerAddress("", nil, r.RemoteAddr)
 	}
-	_ = s.Store.TouchPeerWithAddress(r.Context(), clientFP, inferredAddr)
+	clientVer := sanitizeLabel(r.Header.Get(headerClientVersion), 64)
+	_ = s.Store.TouchPeerMetadata(r.Context(), clientFP, inferredAddr, clientVer)
 	s.Log.Info(fmt.Sprintf("Issued ID token to peer %s (%s), expires %s", peer.Name, r.RemoteAddr, expiresAt.Local().Format(time.TimeOnly)),
 		"peer", peer.Name, "peer_id", peer.ID, "remote", r.RemoteAddr, "expires_at", expiresAt)
 
