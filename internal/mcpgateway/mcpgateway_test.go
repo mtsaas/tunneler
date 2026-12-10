@@ -825,3 +825,118 @@ http_headers = { "DD-API-KEY" = "abc" }
 		t.Fatalf("codex config.toml after re-sync:\n%s", afterCodex2)
 	}
 }
+
+func TestAntigravityToolSyncAndImport(t *testing.T) {
+	home := t.TempDir()
+	tools := KnownToolsForHome(home, "darwin", "")
+
+	// Canonical ID and aliases resolve to ~/.gemini/config/mcp_config.json.
+	wantPath := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	for _, alias := range []string{"antigravity", "agy", "antigravity-cli"} {
+		tool, ok := FindTool(tools, alias)
+		if !ok || tool.ID != "antigravity" || tool.ConfigPath != wantPath {
+			t.Fatalf("FindTool(%q) = (%+v, %v), want antigravity @ %s", alias, tool, ok, wantPath)
+		}
+	}
+
+	// DetectToolsForSync detects Antigravity when ~/.gemini/antigravity-cli exists.
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	detected := DetectToolsForSync(tools)
+	if len(detected) != 1 || detected[0].ID != "antigravity" {
+		t.Fatalf("DetectToolsForSync = %+v, want [antigravity]", detected)
+	}
+	agyTool := detected[0]
+
+	// Seed an existing local user server that must be preserved on sync.
+	if err := os.MkdirAll(filepath.Dir(agyTool.ConfigPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initial := `{
+  "mcpServers": {
+    "local-tool": {
+      "command": "/usr/local/bin/my-local-mcp"
+    }
+  }
+}`
+	if err := os.WriteFile(agyTool.ConfigPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default stdio sync writes tunneler mcp connect entries and preserves local-tool.
+	res1, err := SyncToTool(agyTool, []ServerInfo{
+		{Name: "linear", Transport: "http"},
+		{Name: "obsidian", Transport: "stdio"},
+	}, SyncOptions{TunnelerBin: "/Users/alice/go/bin/tunneler"})
+	if err != nil {
+		t.Fatalf("SyncToTool(antigravity stdio): %v", err)
+	}
+	if len(res1.Added) != 2 || len(res1.Removed) != 0 {
+		t.Fatalf("unexpected sync1 result: %+v", res1)
+	}
+
+	// ImportFromTool imports local-tool and skips the tunneler-managed entries.
+	imp, err := ImportFromTool(agyTool)
+	if err != nil {
+		t.Fatalf("ImportFromTool(antigravity): %v", err)
+	}
+	if len(imp.Servers) != 1 || imp.Servers["local-tool"].Command != "/usr/local/bin/my-local-mcp" {
+		t.Fatalf("unexpected antigravity import: %+v", imp)
+	}
+
+	// 2. Proxy sync switches managed entries to Antigravity's "serverUrl" key and prunes removed "obsidian".
+	res2, err := SyncToTool(agyTool, []ServerInfo{
+		{Name: "linear", Transport: "http"},
+	}, SyncOptions{ProxyURL: "http://127.0.0.1:41921"})
+	if err != nil {
+		t.Fatalf("SyncToTool(antigravity proxy): %v", err)
+	}
+	if len(res2.Updated) != 1 || res2.Updated[0] != "linear" || len(res2.Removed) != 1 || res2.Removed[0] != "obsidian" {
+		t.Fatalf("unexpected sync2 result: %+v", res2)
+	}
+	data, err := os.ReadFile(agyTool.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"serverUrl": "http://127.0.0.1:41921/mcp/linear"`) ||
+		strings.Contains(string(data), `"url":`) ||
+		!strings.Contains(string(data), `"local-tool"`) {
+		t.Fatalf("unexpected antigravity mcp_config.json after proxy sync:\n%s", data)
+	}
+
+	// 3. Removing "linear" from remote servers prunes the serverUrl entry too.
+	res3, err := SyncToTool(agyTool, nil, SyncOptions{ProxyURL: "http://127.0.0.1:41921"})
+	if err != nil {
+		t.Fatalf("SyncToTool(antigravity prune): %v", err)
+	}
+	if len(res3.Removed) != 1 || res3.Removed[0] != "linear" {
+		t.Fatalf("expected serverUrl entry to be pruned, got %+v", res3)
+	}
+
+	// 4. Standalone T3 Code Antigravity provider config is discovered; symlinked copy is deduplicated.
+	t3StandaloneDir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "prov1", "config")
+	t3SymlinkDir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "prov2", "config")
+	if err := os.MkdirAll(t3StandaloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(t3SymlinkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t3StandaloneCfg := filepath.Join(t3StandaloneDir, "mcp_config.json")
+	if err := os.WriteFile(t3StandaloneCfg, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(agyTool.ConfigPath, filepath.Join(t3SymlinkDir, "mcp_config.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	toolsWithT3 := KnownToolsForHome(home, "darwin", "")
+	agyMatches := FindTools(toolsWithT3, "antigravity")
+	if len(agyMatches) != 2 {
+		t.Fatalf("FindTools(antigravity) = %+v, want 2 (primary + standalone T3 Code; symlink deduplicated)", agyMatches)
+	}
+	if agyMatches[0].ConfigPath != wantPath || agyMatches[1].ConfigPath != t3StandaloneCfg {
+		t.Fatalf("unexpected antigravity config paths: %+v", agyMatches)
+	}
+}

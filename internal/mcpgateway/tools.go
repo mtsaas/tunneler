@@ -16,11 +16,12 @@ import (
 // ToolInfo describes an AI client tool whose MCP config tunneler can import
 // from or sync to.
 type ToolInfo struct {
-	ID         string // "claude", "claude-desktop", "cursor", "codex"
-	Label      string
-	ConfigPath string
-	Format     string // "json" or "toml"
-	DetectDir  string // parent/sibling dir indicating the tool is installed
+	ID              string // "claude", "claude-desktop", "cursor", "codex", "antigravity"
+	Label           string
+	ConfigPath      string
+	Format          string   // "json" or "toml"
+	DetectDir       string   // parent/sibling dir indicating the tool is installed
+	ExtraDetectDirs []string // additional dirs indicating the tool is installed
 }
 
 // KnownTools returns the standard AI client config locations for the current OS.
@@ -48,7 +49,8 @@ func KnownToolsForHome(home, goos, appData string) []ToolInfo {
 		claudeDesktopPath = filepath.Join(home, ".config", "Claude", "claude_desktop_config.json")
 	}
 
-	return []ToolInfo{
+	agyConfigPath := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	tools := []ToolInfo{
 		{
 			ID:         "claude",
 			Label:      "Claude Code",
@@ -77,24 +79,100 @@ func KnownToolsForHome(home, goos, appData string) []ToolInfo {
 			Format:     "json",
 			DetectDir:  filepath.Dir(claudeDesktopPath),
 		},
+		{
+			ID:         "antigravity",
+			Label:      "Antigravity",
+			ConfigPath: agyConfigPath,
+			Format:     "json",
+			DetectDir:  filepath.Join(home, ".gemini", "config"),
+			ExtraDetectDirs: []string{
+				filepath.Join(home, ".gemini", "antigravity"),
+				filepath.Join(home, ".gemini", "antigravity-cli"),
+			},
+		},
 	}
+
+	// T3 Code runs Antigravity with per-provider config dirs under
+	// ~/.t3/userdata/providers/antigravity/<hash>/config/mcp_config.json.
+	// When ~/.gemini/config/mcp_config.json already existed, T3 Code symlinks
+	// to it (deduplicated below); otherwise it maintains a standalone file that
+	// should also be synced.
+	canonicalAgyPath := canonicalPath(agyConfigPath)
+	t3Pattern := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "config")
+	if dirs, err := filepath.Glob(t3Pattern); err == nil {
+		slices.Sort(dirs)
+		seen := map[string]bool{canonicalAgyPath: true}
+		for _, dir := range dirs {
+			info, err := os.Stat(dir)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			cfgPath := filepath.Join(dir, "mcp_config.json")
+			canon := canonicalPath(cfgPath)
+			if seen[canon] {
+				continue
+			}
+			seen[canon] = true
+			tools = append(tools, ToolInfo{
+				ID:         "antigravity",
+				Label:      "Antigravity (T3 Code)",
+				ConfigPath: cfgPath,
+				Format:     "json",
+				DetectDir:  dir,
+			})
+		}
+	}
+
+	return tools
 }
 
-// FindTool looks up a ToolInfo by canonical ID or common alias.
-func FindTool(tools []ToolInfo, id string) (ToolInfo, bool) {
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Clean(filepath.Join(resolvedDir, filepath.Base(p)))
+	}
+	return filepath.Clean(p)
+}
+
+func normalizeToolID(id string) string {
 	norm := strings.ToLower(strings.TrimSpace(id))
 	switch norm {
 	case "claude-code", "claudecode":
-		norm = "claude"
+		return "claude"
 	case "claudedesktop":
-		norm = "claude-desktop"
+		return "claude-desktop"
+	case "agy", "antigravity-cli":
+		return "antigravity"
+	default:
+		return norm
 	}
+}
+
+// FindTool looks up the primary ToolInfo by canonical ID or common alias.
+func FindTool(tools []ToolInfo, id string) (ToolInfo, bool) {
+	norm := normalizeToolID(id)
 	for _, t := range tools {
 		if t.ID == norm {
 			return t, true
 		}
 	}
 	return ToolInfo{}, false
+}
+
+// FindTools returns all ToolInfo entries matching a canonical ID or common alias
+// (for example, both ~/.gemini/config/mcp_config.json and any standalone T3 Code
+// Antigravity provider config).
+func FindTools(tools []ToolInfo, id string) []ToolInfo {
+	norm := normalizeToolID(id)
+	var out []ToolInfo
+	for _, t := range tools {
+		if t.ID == norm {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // DetectToolsForImport returns known tools whose config file currently exists.
@@ -119,6 +197,15 @@ func DetectToolsForSync(tools []ToolInfo) []ToolInfo {
 		if t.DetectDir != "" {
 			if info, err := os.Stat(t.DetectDir); err == nil && info.IsDir() {
 				found = append(found, t)
+				continue
+			}
+		}
+		for _, d := range t.ExtraDetectDirs {
+			if d != "" {
+				if info, err := os.Stat(d); err == nil && info.IsDir() {
+					found = append(found, t)
+					break
+				}
 			}
 		}
 	}
@@ -313,7 +400,7 @@ func syncToJSONFile(toolID, path string, servers []ServerInfo, opts SyncOptions)
 
 	changed := false
 	for _, name := range sortedNames {
-		entry := buildJSONSyncEntry(name, bin, proxyBase)
+		entry := buildJSONSyncEntry(toolID, name, bin, proxyBase)
 		existing, exists := mcpMap[name]
 		if !exists {
 			mcpMap[name] = entry
@@ -360,8 +447,13 @@ func syncToJSONFile(toolID, path string, servers []ServerInfo, opts SyncOptions)
 	return res, nil
 }
 
-func buildJSONSyncEntry(name, tunnelerBin, proxyBase string) map[string]any {
+func buildJSONSyncEntry(toolID, name, tunnelerBin, proxyBase string) map[string]any {
 	if proxyBase != "" {
+		if toolID == "antigravity" {
+			return map[string]any{
+				"serverUrl": proxyBase + "/mcp/" + name,
+			}
+		}
 		return map[string]any{
 			"type": "http",
 			"url":  proxyBase + "/mcp/" + name,
@@ -384,7 +476,9 @@ func isTunnelerManagedJSONEntry(raw any, proxyBase string) bool {
 			return true
 		}
 	}
-	if u, _ := m["url"].(string); u != "" {
+	urlVal, _ := m["url"].(string)
+	serverURLVal, _ := m["serverUrl"].(string)
+	if u := firstNonEmpty(urlVal, serverURLVal); u != "" {
 		if proxyBase != "" && strings.HasPrefix(u, proxyBase+"/mcp/") {
 			return true
 		}
