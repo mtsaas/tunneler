@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -289,5 +290,229 @@ func TestPortsCLIOffset(t *testing.T) {
 	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "7000-7010:8000-8010", "--from", "mac-studio")
 	if status != 0 || !strings.Contains(stdout, "Removed 1") {
 		t.Fatalf("ports remove display spec: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+}
+
+func TestPortsResolveCLI(t *testing.T) {
+	cfgDir := setupTestConfigHome(t)
+	ctx := context.Background()
+
+	// Local machine ("mac-studio") identity in agent.json.
+	localStore := authpeer.NewStore(filepath.Join(cfgDir, "agent.json"))
+	_, _, localFP, err := localStore.EnsureIdentityPEM(ctx, "mac-studio")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+
+	// Peer 1: macbook-pro (offset range 5000-5999 -> 15000-15999, exclude 5000, explicit 25432:5432, active 5173->15173 & 5432->25432).
+	mbpStore := authpeer.NewStore(filepath.Join(t.TempDir(), "mbp-agent.json"))
+	if _, err := mbpStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: localFP}); err != nil {
+		t.Fatalf("mbp AddPeer: %v", err)
+	}
+	mbpPM := &portmirror.Server{
+		Hostname: "clarks-mbp",
+		MirrorsForPeer: func(_ context.Context, fp string) (portmirror.PeerMirrors, error) {
+			if !authpeer.EqualFingerprint(fp, localFP) {
+				t.Fatalf("unexpected caller fp %s", fp)
+			}
+			return portmirror.PeerMirrors{
+				Hostname:  "clarks-mbp",
+				Connected: true,
+				Rules: []portmirror.Rule{
+					{Peer: "mac-studio", StartPort: 5000, EndPort: 5999, LocalPort: 15000},
+					{Peer: "mac-studio", StartPort: 5000, EndPort: 5000, Exclude: true},
+					{Peer: "mac-studio", StartPort: 5432, EndPort: 5432, LocalPort: 25432},
+				},
+				Mirrors: []portmirror.ActiveMirror{
+					{Peer: "mac-studio", LocalPort: 15173, RemotePort: 5173, Process: "vite", Rule: "15000-15999:5000-5999", Status: "mirrored"},
+					{Peer: "mac-studio", LocalPort: 25432, RemotePort: 5432, Process: "postgres", Rule: "25432:5432", Status: "mirrored"},
+				},
+			}, nil
+		},
+	}
+	defer mbpPM.Close()
+	mbpAddr, mbpFP := startCLITestAgent(t, &authpeer.Server{
+		Store:        mbpStore,
+		Hostname:     "clarks-mbp",
+		DisableAuth:  true,
+		PortsHandler: mbpPM,
+	})
+
+	// Peer 2: desktop (1:1 range 5000-5999, active 5173->5173).
+	desktopStore := authpeer.NewStore(filepath.Join(t.TempDir(), "desktop-agent.json"))
+	if _, err := desktopStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: localFP}); err != nil {
+		t.Fatalf("desktop AddPeer: %v", err)
+	}
+	desktopPM := &portmirror.Server{
+		Hostname: "desktop-box",
+		MirrorsForPeer: func(_ context.Context, _ string) (portmirror.PeerMirrors, error) {
+			return portmirror.PeerMirrors{
+				Hostname:  "desktop-box",
+				Connected: true,
+				Rules: []portmirror.Rule{
+					{Peer: "mac-studio", StartPort: 5000, EndPort: 5999},
+				},
+				Mirrors: []portmirror.ActiveMirror{
+					{Peer: "mac-studio", LocalPort: 5173, RemotePort: 5173, Process: "vite", Rule: "5000-5999", Status: "mirrored"},
+				},
+			}, nil
+		},
+	}
+	defer desktopPM.Close()
+	desktopAddr, desktopFP := startCLITestAgent(t, &authpeer.Server{
+		Store:        desktopStore,
+		Hostname:     "desktop-box",
+		DisableAuth:  true,
+		PortsHandler: desktopPM,
+	})
+
+	// Peer 3: old-peer (no PortsHandler -> HTTP 404 -> unsupported).
+	oldStore := authpeer.NewStore(filepath.Join(t.TempDir(), "old-agent.json"))
+	if _, err := oldStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: localFP}); err != nil {
+		t.Fatalf("old AddPeer: %v", err)
+	}
+	oldAddr, oldFP := startCLITestAgent(t, &authpeer.Server{
+		Store:       oldStore,
+		Hostname:    "old-peer",
+		DisableAuth: true,
+	})
+
+	// Peer 4: offline-peer (guaranteed closed loopback port).
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	offlineAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	offlineCert, offlineKey, err := authpeer.GenerateIdentity("offline-peer")
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+	_, offlineFP, err := authpeer.ParseIdentity(offlineCert, offlineKey)
+	if err != nil {
+		t.Fatalf("ParseIdentity: %v", err)
+	}
+
+	// Register all 4 peers on mac-studio.
+	for _, p := range []authpeer.TrustedPeer{
+		{Name: "macbook-pro", Address: mbpAddr, Fingerprint: mbpFP},
+		{Name: "desktop", Address: desktopAddr, Fingerprint: desktopFP},
+		{Name: "old-peer", Address: oldAddr, Fingerprint: oldFP},
+		{Name: "offline-peer", Address: offlineAddr, Fingerprint: offlineFP},
+	} {
+		if _, err := localStore.AddPeer(ctx, p); err != nil {
+			t.Fatalf("localStore.AddPeer(%s): %v", p.Name, err)
+		}
+	}
+
+	type resolveJSON struct {
+		QueryPorts []int                    `json:"query_ports"`
+		Peers      []resolvedPeerStatus     `json:"peers"`
+		Mappings   []portmirror.PortMapping `json:"mappings"`
+		Rules      []portmirror.RuleMapping `json:"rules"`
+	}
+
+	// 1. Resolve port 5173 across all peers (-o json): appears as 5173 on desktop and 15173 on macbook-pro.
+	stdout, stderr, status := runCLIWithHome(t, "-o", "json", "ports", "resolve", "5173")
+	if status != 0 {
+		t.Fatalf("ports resolve 5173 -o json failed: status=%d stderr=%s", status, stderr)
+	}
+	var resp resolveJSON
+	if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
+		t.Fatalf("unmarshal resolve JSON: %v\nstdout=%s", err, stdout)
+	}
+	if len(resp.QueryPorts) != 1 || resp.QueryPorts[0] != 5173 {
+		t.Fatalf("query_ports = %v, want [5173]", resp.QueryPorts)
+	}
+	if len(resp.Peers) != 4 {
+		t.Fatalf("peers len = %d, want 4: %+v", len(resp.Peers), resp.Peers)
+	}
+	peerByName := make(map[string]resolvedPeerStatus, len(resp.Peers))
+	for _, p := range resp.Peers {
+		peerByName[p.Name] = p
+	}
+	if !peerByName["macbook-pro"].Connected || peerByName["macbook-pro"].Status != "connected" || peerByName["macbook-pro"].Hostname != "clarks-mbp" {
+		t.Fatalf("unexpected macbook-pro status: %+v", peerByName["macbook-pro"])
+	}
+	if peerByName["old-peer"].Status != "unsupported" {
+		t.Fatalf("old-peer status = %q, want unsupported", peerByName["old-peer"].Status)
+	}
+	if peerByName["offline-peer"].Status != "offline" {
+		t.Fatalf("offline-peer status = %q, want offline", peerByName["offline-peer"].Status)
+	}
+	if len(resp.Mappings) != 2 {
+		t.Fatalf("mappings len = %d, want 2: %+v", len(resp.Mappings), resp.Mappings)
+	}
+	// Sorted by (local_port, peer): desktop then macbook-pro.
+	if resp.Mappings[0].Peer != "desktop" || resp.Mappings[0].PeerPort != 5173 || !resp.Mappings[0].Active {
+		t.Fatalf("mappings[0] = %+v, want desktop:5173 active", resp.Mappings[0])
+	}
+	if resp.Mappings[1].Peer != "macbook-pro" || resp.Mappings[1].PeerPort != 15173 || resp.Mappings[1].PeerListen != "localhost:15173" || !resp.Mappings[1].Active {
+		t.Fatalf("mappings[1] = %+v, want macbook-pro:15173 active", resp.Mappings[1])
+	}
+
+	// 2. Human-readable output for 5173 shows both peers and unavailable peers note.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "resolve", "5173")
+	if status != 0 {
+		t.Fatalf("ports resolve 5173 failed: status=%d stderr=%s", status, stderr)
+	}
+	for _, want := range []string{"localhost:15173", "macbook-pro", "localhost:5173", "desktop", "mirrored", "Unavailable peers:", "old-peer (unsupported", "offline-peer (offline"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("ports resolve 5173 output missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 3. Query inactive range port (5174) and excluded port (5000) filtered to --peer macbook-pro via alias "where".
+	stdout, stderr, status = runCLIWithHome(t, "-o", "json", "ports", "where", "localhost:5174", ":5000", "--peer", "macbook-pro")
+	if status != 0 {
+		t.Fatalf("ports where failed: status=%d stderr=%s", status, stderr)
+	}
+	resp = resolveJSON{}
+	if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
+		t.Fatalf("unmarshal where JSON: %v", err)
+	}
+	if len(resp.Peers) != 1 || resp.Peers[0].Name != "macbook-pro" {
+		t.Fatalf("expected single peer macbook-pro, got %+v", resp.Peers)
+	}
+	if len(resp.Mappings) != 2 {
+		t.Fatalf("expected 2 mappings (5000 excluded, 5174 configured), got %+v", resp.Mappings)
+	}
+	if resp.Mappings[0].LocalPort != 5000 || resp.Mappings[0].Status != "excluded" || resp.Mappings[0].PeerPort != 0 {
+		t.Fatalf("mappings[0] = %+v, want 5000 excluded", resp.Mappings[0])
+	}
+	if resp.Mappings[1].LocalPort != 5174 || resp.Mappings[1].Status != "configured" || resp.Mappings[1].PeerPort != 15174 || resp.Mappings[1].Active {
+		t.Fatalf("mappings[1] = %+v, want 5174 -> 15174 configured", resp.Mappings[1])
+	}
+
+	// 4. Query unmapped port (8080) returns empty mappings and helpful text message.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "resolve", "8080", "--peer", "macbook-pro")
+	if status != 0 {
+		t.Fatalf("ports resolve 8080 failed: status=%d stderr=%s", status, stderr)
+	}
+	if !strings.Contains(stdout, "Port 8080 is not mirrored on macbook-pro.") {
+		t.Fatalf("unexpected unmapped output: %s", stdout)
+	}
+
+	// 5. No port arguments shows PEER RULES and ACTIVE PEER MIRRORS overview.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "resolve", "--peer", "macbook-pro")
+	if status != 0 {
+		t.Fatalf("ports resolve (all) failed: status=%d stderr=%s", status, stderr)
+	}
+	for _, want := range []string{"PEER RULES", "5000-5999", "15000-15999", "+10000", "ACTIVE PEER MIRRORS", ":5173", "localhost:15173", ":5432", "localhost:25432"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("ports resolve (all) missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 6. Invalid port arg returns usage error (exit 2).
+	_, _, status = runCLIWithHome(t, "ports", "resolve", "5000-5999")
+	if status != 2 {
+		t.Fatalf("ports resolve range status = %d, want 2 (usage)", status)
+	}
+
+	// 7. Unknown --peer returns clear error listing paired peers.
+	_, stderr, status = runCLIWithHome(t, "ports", "resolve", "5173", "--peer", "no-such-peer")
+	if status == 0 || !strings.Contains(stderr, "macbook-pro") || !strings.Contains(stderr, "desktop") {
+		t.Fatalf("unknown --peer: status=%d stderr=%s", status, stderr)
 	}
 }

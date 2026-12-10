@@ -225,6 +225,12 @@ or, with --via on an unenrolled machine awaiting approval,
   {"event": "peer_approval", "peer", "verification_code", "server_fingerprint"}
 for them to act on, waits, then writes {"event": "logged_in"}.
 
+"tunneler ports resolve [PORT] --output json" queries paired peers to find what
+local port(s) on this machine appear as on those peers, writing
+  {"query_ports", "peers", "mappings", "rules"}
+where each mapping reports local_port, peer, peer_port, peer_listen, status,
+and active.
+
 To run a database command, prefer "tunneler connect -- COMMAND": nothing
 has to be parsed and no credentials are shown.
 
