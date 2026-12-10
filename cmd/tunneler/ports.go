@@ -40,6 +40,7 @@ or pin individual ports immediately:
 
 Changes take effect automatically in your running "tunneler serve" daemon.`,
 		Example: `$ tunneler ports add 5000-5999 --from mac-studio
+$ tunneler ports add 5000-5999 --offset 10000 --from mac-studio
 $ tunneler ports add 9222 15432:5432 --from mac-studio
 $ tunneler ports exclude 5000 --from mac-studio
 $ tunneler ports list
@@ -56,6 +57,7 @@ $ tunneler ports remove 9222 --from mac-studio`,
 
 func portsAddCmd() *cobra.Command {
 	var fromPeer string
+	var offset int
 	cmd := &cobra.Command{
 		Use:   "add <port|start-end|local:remote>...",
 		Short: "Mirror ports or ranges from a paired peer",
@@ -64,19 +66,24 @@ func portsAddCmd() *cobra.Command {
 Each argument can be:
   * A port range (5000-5999): mirrors any listening port in that range as it starts/stops.
   * A single port (9222): mirrors localhost:9222 immediately.
-  * A remapped port (15432:5432): binds local port 15432 to remote port 5432.
+  * A remapped port or range (15432:5432 or 15000-15999:5000-5999): binds shifted local ports.
+
+Use --offset N (positive or negative) to shift local ports relative to remote ports
+(e.g. "5000-5999 --offset 10000" maps remote 5432 to local 15432).
 
 If --from is omitted in an interactive terminal, you will be prompted to pick
 from your paired peers.`,
 		Example: `$ tunneler ports add 5000-5999 --from mac-studio
+$ tunneler ports add 5000-5999 --offset 10000 --from mac-studio
 $ tunneler ports add 9222 --from mac-studio
 $ tunneler ports add 15432:5432 --from mac-studio`,
 		Args: usage(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runPortsAdd(cmd.Context(), fromPeer, args, false)
+			return runPortsAdd(cmd.Context(), fromPeer, args, offset, false)
 		},
 	}
 	cmd.Flags().StringVar(&fromPeer, "from", "", "paired peer name or ID to mirror ports from")
+	cmd.Flags().IntVar(&offset, "offset", 0, "shift local ports by N relative to remote ports (e.g. 10000 maps 5000-5999 to 15000-15999)")
 	return cmd
 }
 
@@ -94,14 +101,14 @@ prompted to pick from your paired peers.`,
 $ tunneler ports exclude 5000-5010 --from mac-studio`,
 		Args: usage(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runPortsAdd(cmd.Context(), fromPeer, args, true)
+			return runPortsAdd(cmd.Context(), fromPeer, args, 0, true)
 		},
 	}
 	cmd.Flags().StringVar(&fromPeer, "from", "", "paired peer name or ID to exclude ports for")
 	return cmd
 }
 
-func runPortsAdd(ctx context.Context, fromPeer string, specs []string, exclude bool) error {
+func runPortsAdd(ctx context.Context, fromPeer string, specs []string, offset int, exclude bool) error {
 	peerName, peerAddr, err := resolveOrPromptPeer(ctx, fromPeer, nil)
 	if err != nil {
 		return err
@@ -115,6 +122,10 @@ func runPortsAdd(ctx context.Context, fromPeer string, specs []string, exclude b
 		}
 		if exclude && lp != 0 {
 			return usageError{fmt.Errorf("exclude rule %q cannot use local:remote remapping", raw)}
+		}
+		lp, err = portmirror.ApplyOffset(sp, ep, lp, offset)
+		if err != nil {
+			return usageError{err}
 		}
 		r := portmirror.Rule{
 			Peer:      peerName,
@@ -189,6 +200,7 @@ func runPortsAdd(ctx context.Context, fromPeer string, specs []string, exclude b
 
 func portsRemoveCmd() *cobra.Command {
 	var fromPeer string
+	var offset int
 	var removeAll bool
 	cmd := &cobra.Command{
 		Use:     "remove [port|start-end|local:remote]...",
@@ -197,14 +209,20 @@ func portsRemoveCmd() *cobra.Command {
 		Long: `Remove port mirror or exclude rules for a paired peer.
 
 Pass one or more port specifications to remove specific rules, or --all to
-remove every rule for that peer. If --from is omitted in an interactive
-terminal, you will be prompted to pick from known peers.`,
+remove every rule for that peer. Use --offset to match a rule added with
+--offset (or pass its LOCAL-LOCAL:REMOTE-REMOTE display form directly). If
+--from is omitted in an interactive terminal, you will be prompted to pick
+from known peers.`,
 		Example: `$ tunneler ports remove 9222 --from mac-studio
 $ tunneler ports remove 5000-5999 --from mac-studio
+$ tunneler ports remove 5000-5999 --offset 10000 --from mac-studio
 $ tunneler ports remove --all --from mac-studio`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if removeAll && len(args) > 0 {
 				return usageError{errors.New("cannot specify both port arguments and --all")}
+			}
+			if removeAll && offset != 0 {
+				return usageError{errors.New("cannot combine --offset with --all")}
 			}
 			if !removeAll && len(args) == 0 {
 				return usageError{errors.New("specify one or more ports/ranges to remove, or pass --all")}
@@ -236,6 +254,10 @@ $ tunneler ports remove --all --from mac-studio`,
 			var targets []portmirror.Rule
 			for _, raw := range args {
 				sp, ep, lp, err := portmirror.ParsePortSpec(raw)
+				if err != nil {
+					return usageError{err}
+				}
+				lp, err = portmirror.ApplyOffset(sp, ep, lp, offset)
 				if err != nil {
 					return usageError{err}
 				}
@@ -274,6 +296,7 @@ $ tunneler ports remove --all --from mac-studio`,
 		},
 	}
 	cmd.Flags().StringVar(&fromPeer, "from", "", "paired peer name or ID to remove rules for")
+	cmd.Flags().IntVar(&offset, "offset", 0, "match a rule added with --offset N")
 	cmd.Flags().BoolVar(&removeAll, "all", false, "remove all rules for the selected peer")
 	return cmd
 }

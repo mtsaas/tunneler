@@ -34,11 +34,14 @@ func TestParsePortSpec(t *testing.T) {
 		{raw: "15432:5432", wantStart: 5432, wantEnd: 5432, wantLocal: 15432, wantString: "15432:5432"},
 		{raw: "5432:5432", wantStart: 5432, wantEnd: 5432, wantLocal: 0, wantString: "5432"},
 		{raw: " 3000 - 3010 ", wantStart: 3000, wantEnd: 3010, wantLocal: 0, wantString: "3000-3010"},
+		{raw: "15000-15999:5000-5999", wantStart: 5000, wantEnd: 5999, wantLocal: 15000, wantString: "15000-15999:5000-5999"},
+		{raw: "5000-5999:5000-5999", wantStart: 5000, wantEnd: 5999, wantLocal: 0, wantString: "5000-5999"},
 		{raw: "", wantErr: true},
 		{raw: "0", wantErr: true},
 		{raw: "70000", wantErr: true},
 		{raw: "5999-5000", wantErr: true},
 		{raw: "15432:5000-5010", wantErr: true},
+		{raw: "15000-15005:5000-5010", wantErr: true},
 		{raw: "abc", wantErr: true},
 		{raw: "1:2:3", wantErr: true},
 	}
@@ -545,4 +548,133 @@ func TestEndToEndMirroring(t *testing.T) {
 	waitForState(t, statePath, "all mirrors removed", func(s RuntimeState) bool {
 		return len(s.Mirrors) == 0 && len(s.Peers) == 0
 	})
+}
+
+func TestApplyOffsetAndOffsetRangeMirror(t *testing.T) {
+	// Unit checks for ApplyOffset.
+	if lp, err := ApplyOffset(5000, 5999, 0, 10000); err != nil || lp != 15000 {
+		t.Fatalf("ApplyOffset(+10000) = (%d, %v), want (15000, nil)", lp, err)
+	}
+	if lp, err := ApplyOffset(5000, 5999, 0, -1000); err != nil || lp != 4000 {
+		t.Fatalf("ApplyOffset(-1000) = (%d, %v), want (4000, nil)", lp, err)
+	}
+	if _, err := ApplyOffset(5432, 5432, 15432, 100); err == nil {
+		t.Fatal("expected error combining --offset with explicit local:remote")
+	}
+	if _, err := ApplyOffset(60000, 65000, 0, 1000); err == nil {
+		t.Fatal("expected error when offset exceeds 65535")
+	}
+	if _, err := ApplyOffset(100, 200, 0, -100); err == nil {
+		t.Fatal("expected error when negative offset drops below 1")
+	}
+
+	// End-to-end Manager test: remote port in [simRemote-2, simRemote+2] shifted to local port simLocal.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	remoteAuthStore := authpeer.NewStore(filepath.Join(dir, "remote-agent.json"))
+	localAuthStore := authpeer.NewStore(filepath.Join(dir, "local-agent.json"))
+	portsCfgStore := NewConfigStore(filepath.Join(dir, "ports.json"))
+	statePath := filepath.Join(dir, "ports-state.json")
+
+	echoPort, stopEcho := startEchoServer(t, "offset:")
+	defer stopEcho()
+	simRemote := 5432
+	simLocal := allocFreePorts(t, 1)[0]
+	offset := simLocal - simRemote
+
+	pmServer := &Server{
+		PollInterval:          40 * time.Millisecond,
+		KeepaliveInterval:     2 * time.Second,
+		DisableContainerWatch: true,
+		ListListeners: func(context.Context) ([]ListenerInfo, error) {
+			return []ListenerInfo{{Port: simRemote, PID: 2001, Process: "postgres"}}, nil
+		},
+		DialLocal: func(dialCtx context.Context, port int, _ string) (net.Conn, error) {
+			if port != simRemote {
+				return nil, fmt.Errorf("unexpected remote port %d", port)
+			}
+			var d net.Dialer
+			return d.DialContext(dialCtx, "tcp4", fmt.Sprintf("127.0.0.1:%d", echoPort))
+		},
+	}
+	defer pmServer.Close()
+
+	authSrv := &authpeer.Server{
+		Store:        remoteAuthStore,
+		Hostname:     "mac-studio",
+		DisableAuth:  true,
+		PortsHandler: pmServer,
+	}
+	tlsCfg, remoteFP, err := authSrv.TLSConfig(ctx)
+	if err != nil {
+		t.Fatalf("TLSConfig: %v", err)
+	}
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	httpSrv := &http.Server{Handler: authSrv.Handler()}
+	go func() { _ = httpSrv.Serve(tls.NewListener(rawLn, tlsCfg)) }()
+	defer httpSrv.Close()
+
+	_, _, localFP, err := localAuthStore.EnsureIdentityPEM(ctx, "macbook-pro")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	if _, err := remoteAuthStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "macbook-pro", Fingerprint: localFP}); err != nil {
+		t.Fatalf("remote AddPeer: %v", err)
+	}
+	if _, err := localAuthStore.AddPeer(ctx, authpeer.TrustedPeer{Name: "mac-studio", Fingerprint: remoteFP, Address: rawLn.Addr().String()}); err != nil {
+		t.Fatalf("local AddPeer: %v", err)
+	}
+
+	localStart, err := ApplyOffset(simRemote-2, simRemote+2, 0, offset)
+	if err != nil {
+		t.Fatalf("ApplyOffset: %v", err)
+	}
+	if _, err := portsCfgStore.AddRules(ctx, Rule{
+		Peer:      "mac-studio",
+		StartPort: simRemote - 2,
+		EndPort:   simRemote + 2,
+		LocalPort: localStart,
+	}); err != nil {
+		t.Fatalf("AddRules: %v", err)
+	}
+
+	mgr := &Manager{
+		ConfigStore:           portsCfgStore,
+		AuthStore:             localAuthStore,
+		StatePath:             statePath,
+		SelfHostname:          "macbook-pro",
+		ReloadInterval:        30 * time.Millisecond,
+		ConflictRetryInterval: 80 * time.Millisecond,
+	}
+	mgrDone := make(chan struct{})
+	go func() {
+		defer close(mgrDone)
+		_ = mgr.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-mgrDone
+	}()
+
+	waitForState(t, statePath, "offset range port mirrored", func(s RuntimeState) bool {
+		for _, m := range s.Mirrors {
+			if m.LocalPort == simLocal && m.RemotePort == simRemote && m.Status == "mirrored" && m.Process == "postgres" {
+				return true
+			}
+		}
+		return false
+	})
+
+	reply, err := roundTripTCP(simLocal, "hello-offset")
+	if err != nil {
+		t.Fatalf("roundTripTCP(%d): %v", simLocal, err)
+	}
+	if reply != "offset:hello-offset" {
+		t.Fatalf("reply = %q, want %q", reply, "offset:hello-offset")
+	}
 }

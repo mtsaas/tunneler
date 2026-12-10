@@ -37,12 +37,23 @@ func (r Rule) IsRange() bool {
 	return r.EndPort > r.StartPort
 }
 
-// EffectiveLocalPort returns the local port used for a single-port rule.
-func (r Rule) EffectiveLocalPort() int {
+// Offset returns the signed port shift (local - remote) for r, or 0 for 1:1 mirroring.
+func (r Rule) Offset() int {
 	if r.LocalPort > 0 {
-		return r.LocalPort
+		return r.LocalPort - r.StartPort
 	}
-	return r.StartPort
+	return 0
+}
+
+// LocalPortFor returns the local port mapped to remotePort under r.
+func (r Rule) LocalPortFor(remotePort int) int {
+	return remotePort + r.Offset()
+}
+
+// EffectiveLocalPort returns the local start port used for r (or the single
+// local port for a single-port rule).
+func (r Rule) EffectiveLocalPort() int {
+	return r.LocalPortFor(r.StartPort)
 }
 
 // MatchesRemote reports whether remotePort falls inside this rule.
@@ -50,9 +61,13 @@ func (r Rule) MatchesRemote(remotePort int) bool {
 	return remotePort >= r.StartPort && remotePort <= r.EndPort
 }
 
-// Display returns the human-readable port specification ("5000-5999", "9222", or "15432:5432").
+// Display returns the human-readable port specification ("5000-5999",
+// "15000-15999:5000-5999", "9222", or "15432:5432").
 func (r Rule) Display() string {
 	if r.IsRange() {
+		if r.LocalPort > 0 && r.LocalPort != r.StartPort {
+			return fmt.Sprintf("%d-%d:%d-%d", r.LocalPort, r.LocalPortFor(r.EndPort), r.StartPort, r.EndPort)
+		}
 		return fmt.Sprintf("%d-%d", r.StartPort, r.EndPort)
 	}
 	if r.LocalPort > 0 && r.LocalPort != r.StartPort {
@@ -63,7 +78,11 @@ func (r Rule) Display() string {
 
 // Key returns a canonical deduplication key for r.
 func (r Rule) Key() string {
-	return fmt.Sprintf("%s|%t|%d|%d|%d", strings.ToLower(strings.TrimSpace(r.Peer)), r.Exclude, r.StartPort, r.EndPort, r.LocalPort)
+	lp := r.LocalPort
+	if lp == r.StartPort {
+		lp = 0
+	}
+	return fmt.Sprintf("%s|%t|%d|%d|%d", strings.ToLower(strings.TrimSpace(r.Peer)), r.Exclude, r.StartPort, r.EndPort, lp)
 }
 
 // Validate checks that r has a non-empty peer and valid TCP port bounds.
@@ -78,35 +97,81 @@ func (r Rule) Validate() error {
 		return fmt.Errorf("invalid port range %d-%d", r.StartPort, r.EndPort)
 	}
 	if r.LocalPort != 0 {
+		if r.Exclude {
+			return errors.New("exclude rules cannot use local:remote remapping")
+		}
 		if r.LocalPort < 1 || r.LocalPort > 65535 {
 			return fmt.Errorf("invalid local port %d (must be 1-65535)", r.LocalPort)
 		}
 		if r.IsRange() {
-			return errors.New("local:remote remapping is only supported for single ports")
-		}
-		if r.Exclude {
-			return errors.New("exclude rules cannot use local:remote remapping")
+			localEnd := r.LocalPort + (r.EndPort - r.StartPort)
+			if localEnd < 1 || localEnd > 65535 {
+				return fmt.Errorf("offset local port range %d-%d is out of bounds (must be 1-65535)", r.LocalPort, localEnd)
+			}
 		}
 	}
 	return nil
 }
 
+// ApplyOffset applies a signed port offset (local = remote + offset) to a
+// parsed port specification and returns the resulting LocalPort value.
+func ApplyOffset(startPort, endPort, localPort, offset int) (int, error) {
+	if offset == 0 {
+		return localPort, nil
+	}
+	if localPort != 0 {
+		return 0, errors.New("cannot combine --offset with explicit local:remote mapping")
+	}
+	localStart := startPort + offset
+	localEnd := endPort + offset
+	if localStart < 1 || localStart > 65535 || localEnd < 1 || localEnd > 65535 {
+		if endPort > startPort {
+			return 0, fmt.Errorf("offset %+d puts local port range %d-%d outside 1-65535", offset, localStart, localEnd)
+		}
+		return 0, fmt.Errorf("offset %+d puts local port %d outside 1-65535", offset, localStart)
+	}
+	if localStart == startPort {
+		return 0, nil
+	}
+	return localStart, nil
+}
+
 // ParsePortSpec parses a port specification:
-//   - "9222"       -> single port (start=9222, end=9222, local=0)
-//   - "5000-5999"  -> dynamic range (start=5000, end=5999, local=0)
-//   - "15432:5432" -> remapped single port (start=5432, end=5432, local=15432)
+//   - "9222"                  -> single port (start=9222, end=9222, local=0)
+//   - "5000-5999"             -> dynamic range (start=5000, end=5999, local=0)
+//   - "15432:5432"            -> remapped single port (start=5432, end=5432, local=15432)
+//   - "15000-15999:5000-5999" -> offset dynamic range (start=5000, end=5999, local=15000)
 func ParsePortSpec(raw string) (startPort, endPort, localPort int, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, 0, 0, errors.New("port specification cannot be empty")
 	}
 	if strings.Contains(s, ":") {
-		if strings.Contains(s, "-") {
-			return 0, 0, 0, fmt.Errorf("invalid port spec %q: cannot combine range and local:remote mapping", raw)
-		}
 		left, right, ok := strings.Cut(s, ":")
 		if !ok || strings.Contains(right, ":") {
 			return 0, 0, 0, fmt.Errorf("invalid port mapping %q (expected LOCAL:REMOTE)", raw)
+		}
+		leftRange := strings.Contains(left, "-")
+		rightRange := strings.Contains(right, "-")
+		if leftRange != rightRange {
+			return 0, 0, 0, fmt.Errorf("invalid port spec %q: cannot combine single port and port range", raw)
+		}
+		if leftRange {
+			ls, le, err := parsePortRange(left, raw)
+			if err != nil {
+				return 0, 0, 0, fmt.Errorf("invalid local port range in %q: %w", raw, err)
+			}
+			rs, re, err := parsePortRange(right, raw)
+			if err != nil {
+				return 0, 0, 0, fmt.Errorf("invalid remote port range in %q: %w", raw, err)
+			}
+			if le-ls != re-rs {
+				return 0, 0, 0, fmt.Errorf("invalid port range mapping %q: local span (%d) does not match remote span (%d)", raw, le-ls+1, re-rs+1)
+			}
+			if ls == rs {
+				return rs, re, 0, nil
+			}
+			return rs, re, ls, nil
 		}
 		lp, err := parsePortNum(left)
 		if err != nil {
@@ -122,20 +187,9 @@ func ParsePortSpec(raw string) (startPort, endPort, localPort int, err error) {
 		return rp, rp, lp, nil
 	}
 	if strings.Contains(s, "-") {
-		left, right, ok := strings.Cut(s, "-")
-		if !ok || strings.Contains(right, "-") {
-			return 0, 0, 0, fmt.Errorf("invalid port range %q (expected START-END)", raw)
-		}
-		sp, err := parsePortNum(left)
+		sp, ep, err := parsePortRange(s, raw)
 		if err != nil {
-			return 0, 0, 0, fmt.Errorf("invalid range start in %q: %w", raw, err)
-		}
-		ep, err := parsePortNum(right)
-		if err != nil {
-			return 0, 0, 0, fmt.Errorf("invalid range end in %q: %w", raw, err)
-		}
-		if ep < sp {
-			return 0, 0, 0, fmt.Errorf("invalid port range %q: end port %d is less than start port %d", raw, ep, sp)
+			return 0, 0, 0, err
 		}
 		return sp, ep, 0, nil
 	}
@@ -144,6 +198,25 @@ func ParsePortSpec(raw string) (startPort, endPort, localPort int, err error) {
 		return 0, 0, 0, fmt.Errorf("invalid port %q: %w", raw, err)
 	}
 	return p, p, 0, nil
+}
+
+func parsePortRange(part, raw string) (int, int, error) {
+	left, right, ok := strings.Cut(part, "-")
+	if !ok || strings.Contains(right, "-") {
+		return 0, 0, fmt.Errorf("invalid port range %q (expected START-END)", raw)
+	}
+	sp, err := parsePortNum(left)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid range start in %q: %w", raw, err)
+	}
+	ep, err := parsePortNum(right)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid range end in %q: %w", raw, err)
+	}
+	if ep < sp {
+		return 0, 0, fmt.Errorf("invalid port range %q: end port %d is less than start port %d", raw, ep, sp)
+	}
+	return sp, ep, nil
 }
 
 func parsePortNum(s string) (int, error) {
@@ -202,6 +275,9 @@ func (s *ConfigStore) AddRules(ctx context.Context, incoming ...Rule) (Config, e
 	}
 	for _, r := range incoming {
 		r.Peer = strings.TrimSpace(r.Peer)
+		if r.LocalPort == r.StartPort {
+			r.LocalPort = 0
+		}
 		k := r.Key()
 		found := false
 		for i := range cfg.Rules {

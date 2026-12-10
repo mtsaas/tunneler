@@ -654,26 +654,30 @@ func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []Act
 			if !ok {
 				continue
 			}
-			if existing, taken := desired[li.Port]; taken {
+			localPort := matchedRule.LocalPortFor(li.Port)
+			if localPort < 1 || localPort > 65535 || IsReservedTunnelerPort(localPort) {
+				continue
+			}
+			if existing, taken := desired[localPort]; taken {
 				if existing.peerKey == key && existing.remotePort == li.Port {
 					continue
 				}
 				// Another peer (or explicit remapping) already claimed this local port.
 				conflicts = append(conflicts, ActiveMirror{
 					Peer:       name,
-					LocalPort:  li.Port,
+					LocalPort:  localPort,
 					RemotePort: li.Port,
 					Process:    li.Process,
 					Rule:       matchedRule.Display(),
 					Status:     "conflict",
-					Error:      fmt.Sprintf("local port %d already assigned to %s:%d", li.Port, existing.peerName, existing.remotePort),
+					Error:      fmt.Sprintf("local port %d already assigned to %s:%d", localPort, existing.peerName, existing.remotePort),
 				})
 				continue
 			}
 			if countPerPeer[key] >= m.MaxPortsPerPeer {
 				conflicts = append(conflicts, ActiveMirror{
 					Peer:       name,
-					LocalPort:  li.Port,
+					LocalPort:  localPort,
 					RemotePort: li.Port,
 					Process:    li.Process,
 					Rule:       matchedRule.Display(),
@@ -682,11 +686,11 @@ func (m *Manager) computeDesiredLocked(cfg Config) (map[int]desiredMirror, []Act
 				})
 				continue
 			}
-			desired[li.Port] = desiredMirror{
+			desired[localPort] = desiredMirror{
 				peerKey:    key,
 				peerName:   name,
 				address:    addr,
-				localPort:  li.Port,
+				localPort:  localPort,
 				remotePort: li.Port,
 				process:    li.Process,
 				rule:       matchedRule.Display(),

@@ -223,3 +223,71 @@ func TestAdoptLegacyPeerState(t *testing.T) {
 		t.Fatalf("adopted peer = %+v, err=%v", peer, err)
 	}
 }
+
+func TestPortsCLIOffset(t *testing.T) {
+	cfgDir := setupTestConfigHome(t)
+	ctx := context.Background()
+
+	store := authpeer.NewStore(filepath.Join(cfgDir, "agent.json"))
+	_, _, _, err := store.EnsureIdentityPEM(ctx, "macbook")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	cert, key, err := authpeer.GenerateIdentity("mac-studio")
+	if err != nil {
+		t.Fatalf("GenerateIdentity: %v", err)
+	}
+	_, fp, err := authpeer.ParseIdentity(cert, key)
+	if err != nil {
+		t.Fatalf("ParseIdentity: %v", err)
+	}
+	if _, err := store.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "mac-studio",
+		Address:     "100.80.1.2:41920",
+		Fingerprint: fp,
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	// Add range with positive --offset.
+	stdout, stderr, status := runCLIWithHome(t, "ports", "add", "5000-5999", "--offset", "10000", "--from", "mac-studio")
+	if status != 0 {
+		t.Fatalf("ports add --offset failed (status=%d): stderr=%s", status, stderr)
+	}
+	if !strings.Contains(stdout, "15000-15999:5000-5999") {
+		t.Fatalf("expected offset range display in stdout, got: %s", stdout)
+	}
+
+	// Add range with negative --offset.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "add", "8000-8010", "--offset", "-1000", "--from", "mac-studio")
+	if status != 0 {
+		t.Fatalf("ports add negative --offset failed (status=%d): stderr=%s", status, stderr)
+	}
+	if !strings.Contains(stdout, "7000-7010:8000-8010") {
+		t.Fatalf("expected negative offset range display in stdout, got: %s", stdout)
+	}
+
+	// Reject combining --offset with explicit local:remote mapping.
+	_, _, status = runCLIWithHome(t, "ports", "add", "15432:5432", "--offset", "100", "--from", "mac-studio")
+	if status != 2 {
+		t.Fatalf("add explicit remap with --offset status = %d, want 2", status)
+	}
+
+	// Reject out-of-bounds offset.
+	_, _, status = runCLIWithHome(t, "ports", "add", "60000-65000", "--offset", "1000", "--from", "mac-studio")
+	if status != 2 {
+		t.Fatalf("add out-of-bounds --offset status = %d, want 2", status)
+	}
+
+	// Remove first rule using --offset.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "5000-5999", "--offset", "10000", "--from", "mac-studio")
+	if status != 0 || !strings.Contains(stdout, "Removed 1") {
+		t.Fatalf("ports remove --offset: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Remove second rule using its displayed LOCAL-LOCAL:REMOTE-REMOTE spec.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "7000-7010:8000-8010", "--from", "mac-studio")
+	if status != 0 || !strings.Contains(stdout, "Removed 1") {
+		t.Fatalf("ports remove display spec: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+}
