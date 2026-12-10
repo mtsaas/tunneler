@@ -270,13 +270,13 @@ func RemoveShim(path string) (bool, error) {
 
 // ProfileStatus summarizes the active default subscription in azureProfile.json.
 type ProfileStatus struct {
-	LoggedIn          bool   `json:"logged_in"`
-	ManagedIdentity   bool   `json:"managed_identity"`
-	SubscriptionID    string `json:"subscription_id,omitempty"`
-	SubscriptionName  string `json:"subscription_name,omitempty"`
-	TenantID          string `json:"tenant_id,omitempty"`
-	UserType          string `json:"user_type,omitempty"`
-	AzureConfigDir    string `json:"azure_config_dir,omitempty"`
+	LoggedIn         bool   `json:"logged_in"`
+	ManagedIdentity  bool   `json:"managed_identity"`
+	SubscriptionID   string `json:"subscription_id,omitempty"`
+	SubscriptionName string `json:"subscription_name,omitempty"`
+	TenantID         string `json:"tenant_id,omitempty"`
+	UserType         string `json:"user_type,omitempty"`
+	AzureConfigDir   string `json:"azure_config_dir,omitempty"`
 }
 
 // DefaultAzureConfigDir returns AZURE_CONFIG_DIR or ~/.azure.
