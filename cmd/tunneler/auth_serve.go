@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -18,7 +19,9 @@ import (
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
 	"github.com/mtsaas/tunneler/internal/mcpgateway"
+	"github.com/mtsaas/tunneler/internal/portmirror"
 	"github.com/mtsaas/tunneler/internal/service"
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 func agentStatePath() (string, error) {
@@ -45,12 +48,29 @@ func mcpTokenPath() (string, error) {
 	return filepath.Join(dir, "tunneler", "mcp-tokens.json"), nil
 }
 
+func portsConfigPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "ports.json"), nil
+}
+
+func portsStatePath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "ports-state.json"), nil
+}
+
 type serveOptions struct {
 	listenAddr        string
 	allowNonTailscale bool
 	noInteractive     bool
 	noAuth            bool
 	noMCP             bool
+	noPorts           bool
 	logFile           string
 	verbose           bool
 }
@@ -68,17 +88,17 @@ func newServeCmd(asAuthSubcommand bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Serve tokens and MCP servers over Tailscale",
-		Long: `Serve short-lived ID tokens and configured MCP servers to paired machines over your Tailnet.
+		Short: "Serve auth, MCP, and port mirrors over Tailscale",
+		Long: `Serve short-lived ID tokens, MCP servers, and localhost port mirroring to paired machines over your Tailnet.
 
-Run this on an enrolled machine that can sign in with your identity provider
-and access your MCP servers. Unenrolled machines on the same Tailnet can then
-run "tunneler auth login --via" to borrow short-lived ID tokens and use every
-MCP server configured on this machine ("tunneler mcp sync" or "tunneler mcp proxy").
+Run "tunneler serve install" on each machine you want to link, then pair once
+with "tunneler serve pair" + "tunneler auth login --via". That single mutual
+pairing enables auth delegation, MCP sharing ("tunneler mcp"), and localhost
+TCP port mirroring ("tunneler ports") across both machines.
 
-To keep it running automatically in the background across logins and reboots,
-install it as a user service with "tunneler serve install" and pair machines
-using one-time tokens from "tunneler serve pair".
+On machines that use a peer-delegated login ("tunneler auth login --via"),
+ID token serving is automatically disabled while port mirroring and MCP remain
+active.
 
 By default this server listens only on this machine's Tailscale IP and requires
 mutual TLS with pinned Ed25519 keys. First-time peers are approved either
@@ -105,8 +125,9 @@ $ tunneler serve revoke mac-studio`,
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: local Tailscale IP on port %d)", authpeer.DefaultPort))
 	cmd.Flags().BoolVar(&opts.allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
 	cmd.Flags().BoolVar(&opts.noInteractive, "no-interactive", false, "disable interactive approval prompts and require codes from \"tunneler serve pair\"")
-	cmd.Flags().BoolVar(&opts.noAuth, "no-auth", false, "disable ID token serving (serve MCP servers only)")
-	cmd.Flags().BoolVar(&opts.noMCP, "no-mcp", false, "disable MCP server gateway (serve ID tokens only)")
+	cmd.Flags().BoolVar(&opts.noAuth, "no-auth", false, "disable ID token serving")
+	cmd.Flags().BoolVar(&opts.noMCP, "no-mcp", false, "disable MCP server gateway")
+	cmd.Flags().BoolVar(&opts.noPorts, "no-ports", false, "disable localhost port mirroring")
 	cmd.Flags().StringVar(&opts.logFile, "log-file", "", "append server output and logs to this file")
 
 	cmd.AddCommand(
@@ -122,9 +143,35 @@ $ tunneler serve revoke mac-studio`,
 	return cmd
 }
 
+// adoptLegacyPeerState migrates an already-paired machine's client identity and
+// server peer record from config.json into agent.json if missing, so existing
+// pairings gain mutual port-mirroring support with zero re-pairing.
+func adoptLegacyPeerState(ctx context.Context, store *authpeer.Store, c *client) {
+	if store == nil || c == nil {
+		return
+	}
+	if c.state.Peer.ClientCertPEM != "" && c.state.Peer.ClientKeyPEM != "" {
+		_ = store.ImportIdentityIfMissing(ctx, c.state.Peer.ClientCertPEM, c.state.Peer.ClientKeyPEM)
+	}
+	if c.state.Peer.Address != "" && c.state.Peer.ServerFingerprint != "" {
+		if existing, err := store.FindPeer(ctx, c.state.Peer.ServerFingerprint); err == nil && existing == nil {
+			name := strings.TrimSpace(c.state.Peer.AgentHost)
+			if name == "" {
+				name = c.state.Peer.Address
+			}
+			_, _ = store.AddPeer(ctx, authpeer.TrustedPeer{
+				Name:        name,
+				Hostname:    strings.TrimSpace(c.state.Peer.AgentHost),
+				Fingerprint: c.state.Peer.ServerFingerprint,
+				Address:     c.state.Peer.Address,
+			})
+		}
+	}
+}
+
 func runServe(ctx context.Context, opts serveOptions) (retErr error) {
-	if opts.noAuth && opts.noMCP {
-		return usageError{errors.New("--no-auth and --no-mcp cannot be used together")}
+	if opts.noAuth && opts.noMCP && opts.noPorts {
+		return usageError{errors.New("--no-auth, --no-mcp, and --no-ports cannot all be used together")}
 	}
 	if opts.logFile != "" {
 		if err := os.MkdirAll(filepath.Dir(opts.logFile), 0o755); err != nil {
@@ -164,38 +211,51 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		return usageError{err}
 	}
 
-	var coordServer string
-	loggedIn := false
-	if !opts.noAuth {
-		c, err := loadClient()
-		if err != nil {
-			return err
-		}
-		if c.state.Peer.Address != "" {
-			return errors.New("cannot serve auth tokens using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\" or pass --no-auth")
-		}
-		if c.Server != "" {
-			if _, err := c.tokenWithMinValidity(ctx, peerTokenRefreshWindow); err == nil {
-				loggedIn = true
-			} else if errors.Is(err, errNotLoggedIn) && !opts.noInteractive && interactive() {
-				if c, err = authed(ctx); err != nil {
-					return err
-				}
-				loggedIn = true
-			}
-		}
-		coordServer = c.Server
-	}
-
 	storePath, err := agentStatePath()
 	if err != nil {
 		return err
 	}
 	store := authpeer.NewStore(storePath)
 
+	var coordServer string
+	loggedIn := false
+	c, clientErr := loadClient()
+	if clientErr == nil {
+		adoptLegacyPeerState(ctx, store, c)
+	}
+	if !opts.noAuth {
+		if clientErr != nil {
+			return clientErr
+		}
+		if c.state.Peer.Address != "" {
+			// This machine uses a peer-delegated login (for example a secondary
+			// workstation paired with a primary machine): disable auth token
+			// serving automatically while keeping port mirroring and MCP active.
+			opts.noAuth = true
+			log.Info("Auth token serving disabled automatically (this machine uses a peer-delegated login)")
+		} else {
+			if c.Server != "" {
+				if _, err := c.tokenWithMinValidity(ctx, peerTokenRefreshWindow); err == nil {
+					loggedIn = true
+				} else if errors.Is(err, errNotLoggedIn) && !opts.noInteractive && interactive() {
+					if c, err = authed(ctx); err != nil {
+						return err
+					}
+					loggedIn = true
+				}
+			}
+			coordServer = c.Server
+		}
+	}
+
 	localHostname, _ := os.Hostname()
 	tsSelf := authpeer.TailscaleSelf()
 	addrInfo := authpeer.ResolveAgentAddress(listenAddr, tsSelf, localHostname)
+
+	isPeerValid := func(checkCtx context.Context, fp string) bool {
+		p, err := store.FindPeer(checkCtx, fp)
+		return err == nil && p != nil
+	}
 
 	var mcpCfgStore *mcpgateway.ConfigStore
 	var mcpGW *mcpgateway.Gateway
@@ -215,12 +275,38 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 			OAuth:       mcpOAuth,
 			Hostname:    addrInfo.DisplayHost,
 			Log:         log,
-			IsPeerValid: func(checkCtx context.Context, fp string) bool {
-				p, err := store.FindPeer(checkCtx, fp)
-				return err == nil && p != nil
-			},
+			IsPeerValid: isPeerValid,
 		}
 		defer mcpGW.Close()
+	}
+
+	var pmCfgStore *portmirror.ConfigStore
+	var pmSrv *portmirror.Server
+	var pmMgr *portmirror.Manager
+	var pmMgrDone chan struct{}
+	if !opts.noPorts {
+		pCfgPath, err := portsConfigPath()
+		if err != nil {
+			return err
+		}
+		pStatePath, err := portsStatePath()
+		if err != nil {
+			return err
+		}
+		pmCfgStore = portmirror.NewConfigStore(pCfgPath)
+		pmMgr = &portmirror.Manager{
+			ConfigStore:  pmCfgStore,
+			AuthStore:    store,
+			StatePath:    pStatePath,
+			Log:          log,
+			SelfHostname: addrInfo.DisplayHost,
+		}
+		pmSrv = &portmirror.Server{
+			Log:         log,
+			IgnorePorts: pmMgr.BoundPorts,
+			IsPeerValid: isPeerValid,
+		}
+		defer pmSrv.Close()
 	}
 
 	var approve func(context.Context, authpeer.ApprovalRequest) (bool, error)
@@ -237,6 +323,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	if mcpGW != nil {
 		srv.MCPHandler = mcpGW
+	}
+	if pmSrv != nil {
+		srv.PortsHandler = pmSrv
 	}
 	if !opts.noAuth {
 		srv.CurrentServer = func(context.Context) (string, error) {
@@ -278,6 +367,15 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	defer ln.Close()
 
+	if pmMgr != nil {
+		pmMgrDone = make(chan struct{})
+		go func() {
+			defer close(pmMgrDone)
+			_ = pmMgr.Run(ctx)
+		}()
+		defer func() { <-pmMgrDone }()
+	}
+
 	httpSrv := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -286,6 +384,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		<-ctx.Done()
 		if mcpGW != nil {
 			mcpGW.Close()
+		}
+		if pmSrv != nil {
+			pmSrv.Close()
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -314,6 +415,18 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		}
 	}
 
+	portRuleCount := 0
+	portsSummary := "disabled (--no-ports)"
+	if pmCfgStore != nil {
+		pCfg, _ := pmCfgStore.Load(ctx)
+		portRuleCount = len(pCfg.Rules)
+		if portRuleCount == 0 {
+			portsSummary = `enabled (add rules with "tunneler ports add <port-or-range> --from <peer>")`
+		} else {
+			portsSummary = fmt.Sprintf("enabled (%d rule(s) configured)", portRuleCount)
+		}
+	}
+
 	mode := "pairing-code only"
 	if approve != nil {
 		mode = "interactive approval or pairing code"
@@ -327,20 +440,24 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	viaPrompt := "On another machine that can reach this address, run:"
 	if addrInfo.IsTailscale {
-		viaPrompt = "On an unenrolled machine on your Tailnet, run:"
+		viaPrompt = "On another machine on your Tailnet, run:"
 	}
 	primaryVia := ""
 	if len(addrInfo.Via) > 0 {
 		primaryVia = addrInfo.Via[0]
 	}
 
-	heading := "Serving auth & MCP"
-	switch {
-	case opts.noAuth:
-		heading = "Serving MCP"
-	case opts.noMCP:
-		heading = "Serving auth"
+	var enabledServices []string
+	if !opts.noAuth {
+		enabledServices = append(enabledServices, "auth")
 	}
+	if !opts.noMCP {
+		enabledServices = append(enabledServices, "MCP")
+	}
+	if !opts.noPorts {
+		enabledServices = append(enabledServices, "ports")
+	}
+	heading := "Serving " + strings.Join(enabledServices, ", ")
 
 	var details strings.Builder
 	fmt.Fprintf(&details, "%s on %s (%s)\n", heading, actualAddr, printable(addrInfo.DisplayHost))
@@ -352,6 +469,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	if !opts.noMCP {
 		fmt.Fprintf(&details, "  MCP servers:  %s\n", mcpSummary)
+	}
+	if !opts.noPorts {
+		fmt.Fprintf(&details, "  Port mirror:  %s\n", portsSummary)
 	}
 	fmt.Fprintf(&details, "  Fingerprint:  %s\n", authpeer.ShortFingerprint(fp))
 	fmt.Fprintf(&details, "  Pairing:      %s\n\n", mode)
@@ -371,6 +491,8 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		"logged_in":          loggedIn,
 		"auth_enabled":       !opts.noAuth,
 		"mcp_enabled":        !opts.noMCP,
+		"ports_enabled":      !opts.noPorts,
+		"port_rules":         portRuleCount,
 		"server_fingerprint": fp,
 		"pairing_mode":       mode,
 		"mcp_servers":        mcpNames,
@@ -508,8 +630,117 @@ pinned certificate fingerprint, and a single-use secret code.`,
 	return cmd
 }
 
+const peerProbeTimeout = 2 * time.Second
+
+type peerStatusEntry struct {
+	authpeer.TrustedPeer
+	Connected bool     `json:"connected"`
+	Status    string   `json:"status"` // "connected", "offline", "revoked", "no-address", "paired"
+	OS        string   `json:"os,omitempty"`
+	Arch      string   `json:"arch,omitempty"`
+	Services  []string `json:"services,omitempty"`
+	LatencyMs int64    `json:"latency_ms,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
+func probePeers(ctx context.Context, store *authpeer.Store, peers []authpeer.TrustedPeer, probe bool) ([]peerStatusEntry, int) {
+	entries := make([]peerStatusEntry, len(peers))
+	for i, p := range peers {
+		status := "paired"
+		if probe && p.ReachableAddress() == "" {
+			status = "no-address"
+		}
+		entries[i] = peerStatusEntry{
+			TrustedPeer: p,
+			Status:      status,
+		}
+	}
+	if !probe || len(peers) == 0 || store == nil {
+		return entries, 0
+	}
+
+	localHost, _ := os.Hostname()
+	certPEM, keyPEM, _, idErr := store.EnsureIdentityPEM(ctx, localHost)
+
+	var wg sync.WaitGroup
+	for i := range entries {
+		addr := entries[i].ReachableAddress()
+		if addr == "" {
+			entries[i].Status = "no-address"
+			continue
+		}
+		if idErr != nil {
+			entries[i].Status = "offline"
+			entries[i].Error = idErr.Error()
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, peerAddr, serverFP string) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, peerProbeTimeout)
+			defer cancel()
+
+			start := time.Now()
+			info, err := authpeer.FetchInfo(probeCtx, authpeer.PeerConfig{
+				Address:           peerAddr,
+				ServerFingerprint: serverFP,
+				ClientCertPEM:     certPEM,
+				ClientKeyPEM:      keyPEM,
+			})
+			elapsedMs := time.Since(start).Milliseconds()
+			if err != nil {
+				var ae *authpeer.AgentError
+				if errors.As(err, &ae) && ae.Code == authpeer.CodePeerRevoked {
+					entries[idx].Status = "revoked"
+					entries[idx].Error = ae.Message
+				} else {
+					entries[idx].Status = "offline"
+					entries[idx].Error = err.Error()
+				}
+				return
+			}
+
+			entries[idx].Connected = true
+			entries[idx].Status = "connected"
+			entries[idx].LatencyMs = elapsedMs
+			if info.InfoUnsupported {
+				if entries[idx].Version == "" {
+					entries[idx].Version = "older"
+				}
+				return
+			}
+			if info.Version != "" {
+				entries[idx].Version = info.Version
+			}
+			entries[idx].OS = info.OS
+			entries[idx].Arch = info.Arch
+			var svcs []string
+			if info.AuthEnabled {
+				svcs = append(svcs, "auth")
+			}
+			if info.MCPEnabled {
+				svcs = append(svcs, "mcp")
+			}
+			if info.PortsEnabled {
+				svcs = append(svcs, "ports")
+			}
+			entries[idx].Services = svcs
+		}(i, addr, entries[i].Fingerprint)
+	}
+	wg.Wait()
+
+	connected := 0
+	for _, e := range entries {
+		if e.Connected {
+			connected++
+		}
+	}
+	return entries, connected
+}
+
 func servePeersCmd() *cobra.Command {
-	return &cobra.Command{
+	var noProbe bool
+	cmd := &cobra.Command{
 		Use:   "peers",
 		Short: "List machines paired with this machine",
 		Args:  usage(cobra.NoArgs),
@@ -518,44 +749,49 @@ func servePeersCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			peers, err := authpeer.NewStore(storePath).ListPeers(cmd.Context())
+			store := authpeer.NewStore(storePath)
+			if c, err := loadClient(); err == nil {
+				adoptLegacyPeerState(cmd.Context(), store, c)
+			}
+			peers, err := store.ListPeers(cmd.Context())
 			if err != nil {
 				return err
 			}
+			entries, _ := probePeers(cmd.Context(), store, peers, !noProbe)
 			if outputJSON {
-				if peers == nil {
-					peers = []authpeer.TrustedPeer{}
+				if entries == nil {
+					entries = []peerStatusEntry{}
 				}
-				result(peers, "")
+				result(entries, "")
 				return nil
 			}
-			if len(peers) == 0 {
+			if len(entries) == 0 {
 				fmt.Println("No paired machines.")
 				return nil
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-			fmt.Fprintln(w, "ID\tNAME\tUSER@HOST\tTAILSCALE\tAPPROVED\tLAST USED")
-			for _, p := range peers {
-				userHost := p.Hostname
-				if p.Username != "" && p.Hostname != "" {
-					userHost = p.Username + "@" + p.Hostname
-				}
-				ts := p.TailscaleNode
-				if ts == "" {
-					ts = "-"
+			fmt.Fprintln(w, "ID\tNAME\tSTATUS\tVERSION\tSERVICES\tADDRESS\tLAST USED")
+			for _, e := range entries {
+				addr := e.ReachableAddress()
+				svcs := "-"
+				if len(e.Services) > 0 {
+					svcs = strings.Join(e.Services, ",")
 				}
 				lastUsed := "-"
-				if !p.LastUsedAt.IsZero() {
-					lastUsed = p.LastUsedAt.Local().Format(time.DateTime)
+				if !e.LastUsedAt.IsZero() {
+					lastUsed = e.LastUsedAt.Local().Format(time.DateTime)
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					printable(p.ID), printable(p.Name), printable(orDash(userHost)),
-					printable(ts), p.ApprovedAt.Local().Format(time.DateTime), lastUsed)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					printable(e.ID), printable(e.Name), printable(e.Status),
+					printable(orDash(e.Version)), printable(svcs),
+					printable(orDash(addr)), lastUsed)
 			}
 			w.Flush()
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noProbe, "no-probe", false, "skip live connectivity and version checks against paired peers")
+	return cmd
 }
 
 func serveRevokeCmd() *cobra.Command {
@@ -575,7 +811,7 @@ func serveRevokeCmd() *cobra.Command {
 			result(map[string]any{
 				"event": "revoked",
 				"peer":  removed,
-			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens or access MCP servers.", printable(removed.Name), printable(removed.ID)))
+			}, fmt.Sprintf("Revoked paired machine %s (%s). It can no longer renew tokens, access MCP servers, or mirror ports.", printable(removed.Name), printable(removed.ID)))
 			return nil
 		},
 	}
@@ -586,6 +822,7 @@ func serveInstallCmd() *cobra.Command {
 	var allowNonTailscale bool
 	var noAuth bool
 	var noMCP bool
+	var noPorts bool
 	var binaryPath string
 
 	cmd := &cobra.Command{
@@ -607,8 +844,8 @@ $ tunneler serve install --no-auth
 $ tunneler serve install --listen 100.64.0.10:41920`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if noAuth && noMCP {
-				return usageError{errors.New("--no-auth and --no-mcp cannot be used together")}
+			if noAuth && noMCP && noPorts {
+				return usageError{errors.New("--no-auth, --no-mcp, and --no-ports cannot all be used together")}
 			}
 			if listenAddr != "" {
 				var err error
@@ -618,15 +855,6 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 				}
 				if err := authpeer.ValidateListenAddr(listenAddr, allowNonTailscale); err != nil {
 					return usageError{err}
-				}
-			}
-			if !noAuth {
-				c, err := loadClient()
-				if err != nil {
-					return err
-				}
-				if c.state.Peer.Address != "" {
-					return errors.New("cannot install auth server using a peer-delegated login; sign in directly on this machine with \"tunneler auth login\" or pass --no-auth")
 				}
 			}
 
@@ -647,6 +875,9 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 			}
 			if noMCP {
 				args = append(args, "--no-mcp")
+			}
+			if noPorts {
+				args = append(args, "--no-ports")
 			}
 
 			env := captureServiceEnv()
@@ -669,6 +900,7 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 				"args":   args,
 				"auth":   !noAuth,
 				"mcp":    !noMCP,
+				"ports":  !noPorts,
 			}, fmt.Sprintf(
 				"Installed and started tunneler background service (%s)\n"+
 					"  Status:   %s\n"+
@@ -685,8 +917,9 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 	}
 	cmd.Flags().StringVar(&listenAddr, "listen", "", fmt.Sprintf("address to listen on (default: resolve local Tailscale IP on port %d at startup)", authpeer.DefaultPort))
 	cmd.Flags().BoolVar(&allowNonTailscale, "allow-non-tailscale", false, "allow binding to a non-Tailscale, non-loopback address")
-	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "disable ID token serving (serve MCP servers only)")
-	cmd.Flags().BoolVar(&noMCP, "no-mcp", false, "disable MCP server gateway (serve ID tokens only)")
+	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "disable ID token serving")
+	cmd.Flags().BoolVar(&noMCP, "no-mcp", false, "disable MCP server gateway")
+	cmd.Flags().BoolVar(&noPorts, "no-ports", false, "disable localhost port mirroring")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "path to the tunneler binary to run (default: current executable)")
 	return cmd
 }
@@ -712,7 +945,8 @@ func serveUninstallCmd() *cobra.Command {
 }
 
 func serveStatusCmd() *cobra.Command {
-	return &cobra.Command{
+	var noProbe bool
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show background service status",
 		Args:  usage(cobra.NoArgs),
@@ -721,19 +955,46 @@ func serveStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			peerCount := 0
+			var peerEntries []peerStatusEntry
+			connectedPeers := 0
 			if storePath, err := agentStatePath(); err == nil {
-				if peers, err := authpeer.NewStore(storePath).ListPeers(cmd.Context()); err == nil {
-					peerCount = len(peers)
+				store := authpeer.NewStore(storePath)
+				if c, err := loadClient(); err == nil {
+					adoptLegacyPeerState(cmd.Context(), store, c)
+				}
+				if peers, err := store.ListPeers(cmd.Context()); err == nil {
+					peerEntries, connectedPeers = probePeers(cmd.Context(), store, peers, !noProbe)
 				}
 			}
+			if peerEntries == nil {
+				peerEntries = []peerStatusEntry{}
+			}
+			peerCount := len(peerEntries)
+
 			mcpCount := 0
 			if cfgPath, err := mcpConfigPath(); err == nil {
 				if cfg, err := mcpgateway.NewConfigStore(cfgPath).Load(cmd.Context()); err == nil {
 					mcpCount = len(cfg.MCPServers)
 				}
 			}
+			portRuleCount := 0
+			if pCfgPath, err := portsConfigPath(); err == nil {
+				if pCfg, err := portmirror.NewConfigStore(pCfgPath).Load(cmd.Context()); err == nil {
+					portRuleCount = len(pCfg.Rules)
+				}
+			}
+			activeMirrorCount := 0
+			if pStatePath, err := portsStatePath(); err == nil {
+				if rt, ok, err := portmirror.ReadRuntimeState(pStatePath); err == nil && ok && rt.IsDaemonAlive() {
+					for _, m := range rt.Mirrors {
+						if m.Status == "mirrored" {
+							activeMirrorCount++
+						}
+					}
+				}
+			}
 
+			localVersion := version.String()
 			stateLine := st.State
 			if st.Running && st.PID > 0 {
 				stateLine = fmt.Sprintf("running (pid %d)", st.PID)
@@ -741,24 +1002,56 @@ func serveStatusCmd() *cobra.Command {
 				stateLine = "not installed (run \"tunneler serve install\" to set up)"
 			}
 
+			peersSummary := fmt.Sprintf("%d", peerCount)
+			if peerCount > 0 && !noProbe {
+				peersSummary = fmt.Sprintf("%d (%d connected)", peerCount, connectedPeers)
+			}
+
 			var b strings.Builder
 			fmt.Fprintf(&b, "Service (%s): %s\n", st.Platform, stateLine)
+			fmt.Fprintf(&b, "  Version:       %s\n", printable(localVersion))
 			if st.Installed {
 				fmt.Fprintf(&b, "  Binary:        %s\n", printable(orDash(st.BinaryPath)))
 				fmt.Fprintf(&b, "  Config:        %s\n", printable(st.ConfigPath))
 				fmt.Fprintf(&b, "  Logs:          %s\n", printable(st.LogPath))
 			}
-			fmt.Fprintf(&b, "  Paired peers:  %d\n", peerCount)
-			fmt.Fprintf(&b, "  MCP servers:   %d", mcpCount)
+			fmt.Fprintf(&b, "  Paired peers:  %s\n", peersSummary)
+			fmt.Fprintf(&b, "  MCP servers:   %d\n", mcpCount)
+			fmt.Fprintf(&b, "  Port mirrors:  %d active (%d rule(s))", activeMirrorCount, portRuleCount)
+
+			if len(peerEntries) > 0 {
+				b.WriteString("\n\nPEERS\n")
+				var tbl strings.Builder
+				w := tabwriter.NewWriter(&tbl, 0, 0, 3, ' ', 0)
+				fmt.Fprintln(w, "NAME\tSTATUS\tVERSION\tSERVICES\tADDRESS")
+				for _, e := range peerEntries {
+					svcs := "-"
+					if len(e.Services) > 0 {
+						svcs = strings.Join(e.Services, ",")
+					}
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+						printable(e.Name), printable(e.Status), printable(orDash(e.Version)),
+						printable(svcs), printable(orDash(e.ReachableAddress())))
+				}
+				w.Flush()
+				b.WriteString(strings.TrimRight(tbl.String(), "\n"))
+			}
 
 			result(map[string]any{
-				"service":      st,
-				"paired_peers": peerCount,
-				"mcp_servers":  mcpCount,
+				"version":         localVersion,
+				"service":         st,
+				"paired_peers":    peerCount,
+				"connected_peers": connectedPeers,
+				"peers":           peerEntries,
+				"mcp_servers":     mcpCount,
+				"port_rules":      portRuleCount,
+				"port_mirrors":    activeMirrorCount,
 			}, b.String())
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noProbe, "no-probe", false, "skip live connectivity and version checks against paired peers")
+	return cmd
 }
 
 func serveRestartCmd() *cobra.Command {

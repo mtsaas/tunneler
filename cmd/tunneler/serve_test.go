@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,10 +54,14 @@ func TestServeTopLevelAndAliases(t *testing.T) {
 }
 
 func TestServeFlagValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
 	cases := [][]string{
-		{"serve", "--no-auth", "--no-mcp"},
-		{"auth", "serve", "--no-auth", "--no-mcp"},
-		{"serve", "install", "--no-auth", "--no-mcp"},
+		{"serve", "--no-auth", "--no-mcp", "--no-ports"},
+		{"auth", "serve", "--no-auth", "--no-mcp", "--no-ports"},
+		{"serve", "install", "--no-auth", "--no-mcp", "--no-ports"},
 		{"serve", "install", "--listen", "192.168.1.5"},
 		{"serve", "logs", "-n", "0"},
 	}
@@ -135,4 +141,127 @@ func TestServeLogFile(t *testing.T) {
 	data, readErr := os.ReadFile(logPath)
 	testutil.NoError(t, readErr)
 	testutil.Require(t, len(data) > 0, "expected error details written to --log-file")
+}
+
+func TestServeStatusAndPeersProbing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	ctx := t.Context()
+
+	// Start a real remote peer daemon on loopback with a known version and all services enabled.
+	remoteStore := authpeer.NewStore(filepath.Join(t.TempDir(), "remote-agent.json"))
+	remoteSrv := &authpeer.Server{
+		Store:        remoteStore,
+		Hostname:     "mac-studio",
+		Version:      "v9.9.9-test",
+		MCPHandler:   http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
+		PortsHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
+	}
+	remoteAddr, remoteFP := startCLITestAgent(t, remoteSrv)
+
+	// Pick a guaranteed-closed loopback address for an offline peer.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	testutil.NoError(t, err)
+	offlineAddr := closedLn.Addr().String()
+	testutil.NoError(t, closedLn.Close())
+
+	// Populate local agent store with our identity and both peers.
+	localStorePath, err := agentStatePath()
+	testutil.NoError(t, err)
+	localStore := authpeer.NewStore(localStorePath)
+	_, _, localFP, err := localStore.EnsureIdentityPEM(ctx, "macbook-pro")
+	testutil.NoError(t, err)
+
+	// Trust our local identity on the remote server so mTLS succeeds.
+	_, err = remoteStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "macbook-pro",
+		Hostname:    "macbook-pro",
+		Fingerprint: localFP,
+	})
+	testutil.NoError(t, err)
+
+	// Add online and offline peers to the local store.
+	_, err = localStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "mac-studio",
+		Hostname:    "mac-studio",
+		Address:     remoteAddr,
+		Fingerprint: remoteFP,
+	})
+	testutil.NoError(t, err)
+
+	offlineCert, offlineKey, err := authpeer.GenerateIdentity("offline-box")
+	testutil.NoError(t, err)
+	_, offlineFP, err := authpeer.ParseIdentity(offlineCert, offlineKey)
+	testutil.NoError(t, err)
+	_, err = localStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "offline-box",
+		Hostname:    "offline-box",
+		Address:     offlineAddr,
+		Fingerprint: offlineFP,
+		Version:     "v0.1.0",
+	})
+	testutil.NoError(t, err)
+
+	// Human-readable "tunneler serve status" shows version, connected count, and PEERS table.
+	out, errOut, status := runCLIInEnv(t, "serve", "status")
+	testutil.Require(t, status == 0, "serve status failed: status=%d stderr=%q", status, errOut)
+	for _, want := range []string{
+		"Version:",
+		"Paired peers:  2 (1 connected)",
+		"PEERS",
+		"mac-studio",
+		"connected",
+		"v9.9.9-test",
+		"auth,mcp,ports",
+		"offline-box",
+		"offline",
+		"v0.1.0",
+	} {
+		testutil.Require(t, strings.Contains(out, want), "serve status missing %q:\n%s", want, out)
+	}
+
+	// JSON "tunneler serve status -o json" includes version, connected_peers, and peer details.
+	out, errOut, status = runCLIInEnv(t, "serve", "status", "-o", "json")
+	testutil.Require(t, status == 0, "serve status json failed: status=%d stderr=%q", status, errOut)
+	var stPayload struct {
+		Version        string            `json:"version"`
+		PairedPeers    int               `json:"paired_peers"`
+		ConnectedPeers int               `json:"connected_peers"`
+		Peers          []peerStatusEntry `json:"peers"`
+	}
+	testutil.NoError(t, json.Unmarshal([]byte(out), &stPayload))
+	testutil.Require(t, stPayload.Version != "", "expected non-empty local version")
+	testutil.Require(t, stPayload.PairedPeers == 2 && stPayload.ConnectedPeers == 1, "unexpected peer counts: %+v", stPayload)
+	testutil.Require(t, len(stPayload.Peers) == 2, "expected 2 peers, got %d", len(stPayload.Peers))
+
+	byName := make(map[string]peerStatusEntry, len(stPayload.Peers))
+	for _, p := range stPayload.Peers {
+		byName[p.Name] = p
+	}
+	studio := byName["mac-studio"]
+	testutil.Require(t, studio.Connected && studio.Status == "connected", "mac-studio status = %+v", studio)
+	testutil.Require(t, studio.Version == "v9.9.9-test", "mac-studio version = %q", studio.Version)
+	testutil.Require(t, strings.Join(studio.Services, ",") == "auth,mcp,ports", "mac-studio services = %v", studio.Services)
+
+	offline := byName["offline-box"]
+	testutil.Require(t, !offline.Connected && offline.Status == "offline", "offline-box status = %+v", offline)
+	testutil.Require(t, offline.Version == "v0.1.0", "offline-box cached version = %q", offline.Version)
+
+	// "--no-probe" skips live network checks and reports "paired".
+	out, errOut, status = runCLIInEnv(t, "serve", "status", "--no-probe", "-o", "json")
+	testutil.Require(t, status == 0, "serve status --no-probe failed: status=%d stderr=%q", status, errOut)
+	testutil.NoError(t, json.Unmarshal([]byte(out), &stPayload))
+	testutil.Require(t, stPayload.ConnectedPeers == 0, "expected 0 connected with --no-probe, got %d", stPayload.ConnectedPeers)
+	for _, p := range stPayload.Peers {
+		testutil.Require(t, p.Status == "paired", "expected status=paired with --no-probe, got %+v", p)
+	}
+
+	// "tunneler serve peers" shows STATUS, VERSION, and SERVICES columns.
+	out, errOut, status = runCLIInEnv(t, "serve", "peers")
+	testutil.Require(t, status == 0, "serve peers failed: status=%d stderr=%q", status, errOut)
+	for _, want := range []string{"STATUS", "VERSION", "SERVICES", "mac-studio", "connected", "v9.9.9-test", "auth,mcp,ports", "offline-box", "offline"} {
+		testutil.Require(t, strings.Contains(out, want), "serve peers missing %q:\n%s", want, out)
+	}
 }

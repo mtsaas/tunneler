@@ -12,9 +12,13 @@ import (
 const (
 	routePair  = "POST /v1/pair"
 	routeToken = "POST /v1/token"
+	routeInfo  = "GET /v1/info"
 
 	pathPair  = "/v1/pair"
 	pathToken = "/v1/token"
+	pathInfo  = "/v1/info"
+
+	headerClientVersion = "X-Tunneler-Version"
 
 	pairTokenPrefix = "tpair_1_"
 )
@@ -44,6 +48,7 @@ type PairRequest struct {
 	Name     string `json:"name,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
 	Username string `json:"username,omitempty"`
+	Address  string `json:"address,omitempty"`
 	Server   string `json:"server,omitempty"`
 	Nonce    string `json:"nonce"`
 	Code     string `json:"code,omitempty"`
@@ -73,6 +78,19 @@ type TokenResponse struct {
 	IDToken   string    `json:"id_token"`
 	ExpiresAt time.Time `json:"expires_at"`
 	AgentHost string    `json:"agent_host"`
+}
+
+// PeerInfoResponse is returned by GET /v1/info to report a peer daemon's
+// version, platform, and enabled services over mutual TLS.
+type PeerInfoResponse struct {
+	Hostname        string `json:"hostname,omitempty"`
+	Version         string `json:"version,omitempty"`
+	OS              string `json:"os,omitempty"`
+	Arch            string `json:"arch,omitempty"`
+	AuthEnabled     bool   `json:"auth_enabled"`
+	MCPEnabled      bool   `json:"mcp_enabled"`
+	PortsEnabled    bool   `json:"ports_enabled"`
+	InfoUnsupported bool   `json:"-"`
 }
 
 // ErrorResponse is the wire error payload returned by the auth agent.

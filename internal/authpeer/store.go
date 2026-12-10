@@ -18,18 +18,37 @@ import (
 	"time"
 )
 
-// TrustedPeer is a paired client machine/user allowed to request ID tokens
-// from this auth agent.
+// TrustedPeer is a paired peer machine allowed to access this machine's
+// tunneler server (auth tokens, MCP servers, port mirroring).
 type TrustedPeer struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
 	Fingerprint   string    `json:"fingerprint"`
+	Address       string    `json:"address,omitempty"`
+	Version       string    `json:"version,omitempty"`
 	Hostname      string    `json:"hostname,omitempty"`
 	Username      string    `json:"username,omitempty"`
 	TailscaleNode string    `json:"tailscale_node,omitempty"`
 	TailscaleUser string    `json:"tailscale_user,omitempty"`
 	ApprovedAt    time.Time `json:"approved_at"`
 	LastUsedAt    time.Time `json:"last_used_at,omitempty"`
+}
+
+// ReachableAddress returns the peer's normalized host:port for outbound
+// connections, preferring the stored Address and falling back to TailscaleNode.
+func (p TrustedPeer) ReachableAddress() string {
+	if addr := strings.TrimSpace(p.Address); addr != "" {
+		if norm, err := NormalizeAddress(addr); err == nil {
+			return norm
+		}
+		return addr
+	}
+	if node := strings.TrimSpace(p.TailscaleNode); node != "" {
+		if norm, err := NormalizeAddress(node); err == nil {
+			return norm
+		}
+	}
+	return ""
 }
 
 type pairingCodeRecord struct {
@@ -45,11 +64,11 @@ type agentState struct {
 	PairingCodes []pairingCodeRecord `json:"pairing_codes,omitempty"`
 }
 
-// Store persists the auth agent's identity keypair, approved peers, and
-// short-lived one-time pairing codes in a private 0600 JSON file coordinated
-// by an OS file lock. Because every read/write uses the lock, separate CLI
-// commands ("pair", "peers", "revoke") take effect immediately on a running
-// "tunneler auth agent".
+// Store persists this machine's unified Ed25519 identity keypair, trusted
+// peers, and short-lived one-time pairing codes in a private 0600 JSON file
+// coordinated by an OS file lock. Because every read/write uses the lock,
+// separate CLI commands ("pair", "peers", "revoke") take effect immediately on
+// a running "tunneler serve".
 type Store struct {
 	path string
 	now  func() time.Time
@@ -70,40 +89,81 @@ func (s *Store) currentTime() time.Time {
 	return time.Now().UTC()
 }
 
-// EnsureIdentity loads the agent's persistent Ed25519 identity or generates
-// and saves one if none exists yet.
-func (s *Store) EnsureIdentity(ctx context.Context, commonName string) (tls.Certificate, string, error) {
+// EnsureIdentityPEM loads this machine's persistent Ed25519 identity as PEM
+// strings (generating and saving one if none exists yet) and returns its
+// canonical SHA-256 fingerprint.
+func (s *Store) EnsureIdentityPEM(ctx context.Context, commonName string) (certPEM, keyPEM, fp string, err error) {
 	unlock, err := lockStateFile(ctx, s.path)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return "", "", "", err
 	}
 	defer unlock()
 
 	state, err := readAgentState(s.path)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return "", "", "", err
 	}
 	if state.CertPEM != "" && state.KeyPEM != "" {
-		if cert, fp, err := ParseIdentity(state.CertPEM, state.KeyPEM); err == nil {
-			return cert, fp, nil
+		if _, fp, err := ParseIdentity(state.CertPEM, state.KeyPEM); err == nil {
+			return state.CertPEM, state.KeyPEM, fp, nil
 		}
 	}
 	if commonName == "" {
 		commonName = "tunneler-auth-agent"
 	}
-	certPEM, keyPEM, err := GenerateIdentity(commonName)
+	certPEM, keyPEM, err = GenerateIdentity(commonName)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return "", "", "", err
 	}
-	cert, fp, err := ParseIdentity(certPEM, keyPEM)
+	_, fp, err = ParseIdentity(certPEM, keyPEM)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return "", "", "", err
 	}
 	state.CertPEM, state.KeyPEM = certPEM, keyPEM
 	if err := writeAgentState(s.path, &state); err != nil {
+		return "", "", "", err
+	}
+	return certPEM, keyPEM, fp, nil
+}
+
+// ImportIdentityIfMissing adopts an existing PEM keypair (for example from a
+// prior peer login in config.json) into agent.json if no valid identity is
+// stored yet, so the machine presents one unified identity as both client and
+// server.
+func (s *Store) ImportIdentityIfMissing(ctx context.Context, certPEM, keyPEM string) error {
+	if strings.TrimSpace(certPEM) == "" || strings.TrimSpace(keyPEM) == "" {
+		return nil
+	}
+	if _, _, err := ParseIdentity(certPEM, keyPEM); err != nil {
+		return err
+	}
+	unlock, err := lockStateFile(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	state, err := readAgentState(s.path)
+	if err != nil {
+		return err
+	}
+	if state.CertPEM != "" && state.KeyPEM != "" {
+		if _, _, err := ParseIdentity(state.CertPEM, state.KeyPEM); err == nil {
+			return nil
+		}
+	}
+	state.CertPEM, state.KeyPEM = certPEM, keyPEM
+	return writeAgentState(s.path, &state)
+}
+
+// EnsureIdentity loads the agent's persistent Ed25519 identity or generates
+// and saves one if none exists yet.
+func (s *Store) EnsureIdentity(ctx context.Context, commonName string) (tls.Certificate, string, error) {
+	certPEM, keyPEM, _, err := s.EnsureIdentityPEM(ctx, commonName)
+	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	return cert, fp, nil
+	return ParseIdentity(certPEM, keyPEM)
 }
 
 // FindPeer looks up an approved peer by canonical certificate fingerprint.
@@ -125,6 +185,55 @@ func (s *Store) FindPeer(ctx context.Context, fingerprint string) (*TrustedPeer,
 		}
 	}
 	return nil, nil
+}
+
+// ResolvePeer looks up a trusted peer matching idOrName by exact ID,
+// fingerprint, fingerprint prefix (>=6 hex chars), or case-insensitive Name,
+// Hostname, or TailscaleNode.
+func (s *Store) ResolvePeer(ctx context.Context, idOrName string) (*TrustedPeer, error) {
+	query := strings.TrimSpace(idOrName)
+	if query == "" {
+		return nil, errors.New("peer ID or name is required")
+	}
+	peers, err := s.ListPeers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	matches := matchPeers(peers, query)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no paired peer matches %q", idOrName)
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("more than one paired peer matches %q; specify the peer ID instead", idOrName)
+	}
+	peer := peers[matches[0]]
+	return &peer, nil
+}
+
+func matchPeers(peers []TrustedPeer, query string) []int {
+	var matches []int
+	qLower := strings.ToLower(strings.TrimSuffix(query, "."))
+	qHex := strings.TrimPrefix(qLower, fingerprintPrefix)
+	for i, p := range peers {
+		fpHex := strings.TrimPrefix(strings.ToLower(p.Fingerprint), fingerprintPrefix)
+		tsNode := strings.ToLower(strings.TrimSuffix(p.TailscaleNode, "."))
+		tsShort, _, _ := strings.Cut(tsNode, ".")
+		switch {
+		case strings.EqualFold(p.ID, query):
+			matches = append(matches, i)
+		case EqualFingerprint(p.Fingerprint, query):
+			matches = append(matches, i)
+		case len(qHex) >= 6 && strings.HasPrefix(fpHex, qHex):
+			matches = append(matches, i)
+		case strings.EqualFold(p.Name, query):
+			matches = append(matches, i)
+		case p.Hostname != "" && strings.EqualFold(p.Hostname, query):
+			matches = append(matches, i)
+		case tsNode != "" && (tsNode == qLower || tsShort == qLower):
+			matches = append(matches, i)
+		}
+	}
+	return matches
 }
 
 // AddPeer records (or updates) an approved peer keyed by its certificate
@@ -155,8 +264,27 @@ func (s *Store) AddPeer(ctx context.Context, peer TrustedPeer) (TrustedPeer, err
 	updated := false
 	for i := range state.Peers {
 		if EqualFingerprint(state.Peers[i].Fingerprint, peer.Fingerprint) {
-			if !state.Peers[i].ApprovedAt.IsZero() {
-				peer.ApprovedAt = state.Peers[i].ApprovedAt
+			prev := state.Peers[i]
+			if !prev.ApprovedAt.IsZero() {
+				peer.ApprovedAt = prev.ApprovedAt
+			}
+			if peer.Address == "" {
+				peer.Address = prev.Address
+			}
+			if peer.Version == "" {
+				peer.Version = prev.Version
+			}
+			if peer.TailscaleNode == "" {
+				peer.TailscaleNode = prev.TailscaleNode
+			}
+			if peer.TailscaleUser == "" {
+				peer.TailscaleUser = prev.TailscaleUser
+			}
+			if peer.Hostname == "" {
+				peer.Hostname = prev.Hostname
+			}
+			if peer.Username == "" {
+				peer.Username = prev.Username
 			}
 			state.Peers[i] = peer
 			updated = true
@@ -174,6 +302,18 @@ func (s *Store) AddPeer(ctx context.Context, peer TrustedPeer) (TrustedPeer, err
 
 // TouchPeer updates LastUsedAt for an approved peer.
 func (s *Store) TouchPeer(ctx context.Context, fingerprint string) error {
+	return s.TouchPeerMetadata(ctx, fingerprint, "", "")
+}
+
+// TouchPeerWithAddress updates LastUsedAt for an approved peer and backfills
+// Address when it is currently empty and inferredAddress is non-empty.
+func (s *Store) TouchPeerWithAddress(ctx context.Context, fingerprint, inferredAddress string) error {
+	return s.TouchPeerMetadata(ctx, fingerprint, inferredAddress, "")
+}
+
+// TouchPeerMetadata updates LastUsedAt for an approved peer, backfills Address
+// when currently empty, and updates Version when observedVersion is non-empty.
+func (s *Store) TouchPeerMetadata(ctx context.Context, fingerprint, inferredAddress, observedVersion string) error {
 	unlock, err := lockStateFile(ctx, s.path)
 	if err != nil {
 		return err
@@ -187,6 +327,12 @@ func (s *Store) TouchPeer(ctx context.Context, fingerprint string) error {
 	for i := range state.Peers {
 		if EqualFingerprint(state.Peers[i].Fingerprint, fingerprint) {
 			state.Peers[i].LastUsedAt = s.currentTime()
+			if state.Peers[i].Address == "" && strings.TrimSpace(inferredAddress) != "" {
+				state.Peers[i].Address = strings.TrimSpace(inferredAddress)
+			}
+			if v := strings.TrimSpace(observedVersion); v != "" {
+				state.Peers[i].Version = v
+			}
 			return writeAgentState(s.path, &state)
 		}
 	}

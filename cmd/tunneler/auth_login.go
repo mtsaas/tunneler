@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -130,11 +131,25 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 		name = hostname
 	}
 
-	// Reuse the existing client keypair when re-pairing with the same agent so
-	// we stay mapped to the same trusted peer entry.
-	var existingCert, existingKey string
+	// Use one unified Ed25519 identity from agent.json so both machines trust
+	// each other mutually after a single pairing (auth, MCP, and port mirroring).
+	agentStore := authpeer.NewStore(filepath.Join(filepath.Dir(c.path), "agent.json"))
+	if c.state.Peer.ClientCertPEM != "" && c.state.Peer.ClientKeyPEM != "" {
+		_ = agentStore.ImportIdentityIfMissing(ctx, c.state.Peer.ClientCertPEM, c.state.Peer.ClientKeyPEM)
+	}
+	existingCert, existingKey, _, err := agentStore.EnsureIdentityPEM(ctx, name)
+	if err != nil {
+		return err
+	}
+	// If re-pairing with the same legacy server whose cert differs from agent.json,
+	// keep the legacy cert only when already bound to that exact address.
 	if c.state.Peer.Address == addr && c.state.Peer.ClientCertPEM != "" && c.state.Peer.ClientKeyPEM != "" {
 		existingCert, existingKey = c.state.Peer.ClientCertPEM, c.state.Peer.ClientKeyPEM
+	}
+
+	localAddr := ""
+	if tsAddr, err := authpeer.DefaultListenAddr(); err == nil {
+		localAddr = tsAddr
 	}
 
 	res, err := authpeer.Pair(ctx, authpeer.PairOptions{
@@ -144,6 +159,7 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 		Name:                      name,
 		Hostname:                  hostname,
 		Username:                  username,
+		LocalAddress:              localAddr,
 		Server:                    c.Server,
 		ClientCertPEM:             existingCert,
 		ClientKeyPEM:              existingKey,
@@ -187,6 +203,21 @@ func (c *client) loginVia(ctx context.Context, via, code, name string, prompt fu
 			peerAddress: addr,
 		}
 	}
+
+	// Record the remote server as a trusted peer locally so mutual features
+	// (such as port mirroring in either direction) work over the same pairing.
+	remotePeerName := res.Response.AgentHost
+	if remotePeerName == "" {
+		remotePeerName = addr
+	}
+	_, _ = agentStore.AddPeer(ctx, authpeer.TrustedPeer{
+		ID:          authpeer.ShortFingerprint(res.ServerFingerprint),
+		Name:        remotePeerName,
+		Fingerprint: res.ServerFingerprint,
+		Address:     addr,
+		Hostname:    res.Response.AgentHost,
+	})
+
 	peerState := authPeerState{
 		Address:           addr,
 		ServerFingerprint: res.ServerFingerprint,
