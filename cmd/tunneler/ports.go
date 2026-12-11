@@ -54,7 +54,7 @@ $ tunneler ports add 9222 15432:5432 --from mac-studio
 $ tunneler ports exclude 5000 --from mac-studio
 $ tunneler ports list
 $ tunneler ports resolve 5173
-$ tunneler ports remove 9222 --from mac-studio`,
+$ tunneler ports remove rule_a1b2c3`,
 	}
 	cmd.AddCommand(
 		portsAddCmd(),
@@ -82,8 +82,8 @@ Each argument can be:
 Use --offset N (positive or negative) to shift local ports relative to remote ports
 (e.g. "5000-5999 --offset 10000" maps remote 5432 to local 15432).
 
-If --from is omitted in an interactive terminal, you will be prompted to pick
-from your paired peers.`,
+If --from is omitted and only one peer is paired, it is selected automatically;
+otherwise you will be prompted in an interactive terminal.`,
 		Example: `$ tunneler ports add 5000-5999 --from mac-studio
 $ tunneler ports add 5000-5999 --offset 10000 --from mac-studio
 $ tunneler ports add 9222 --from mac-studio
@@ -106,8 +106,9 @@ func portsExcludeCmd() *cobra.Command {
 		Long: `Exclude specific ports or port ranges from being dynamically mirrored from a peer.
 
 Exclusions override range rules (for example, mirroring 5000-5999 while
-excluding 5000). If --from is omitted in an interactive terminal, you will be
-prompted to pick from your paired peers.`,
+excluding 5000). If --from is omitted and only one peer is paired, it is
+selected automatically; otherwise you will be prompted in an interactive
+terminal.`,
 		Example: `$ tunneler ports exclude 5000 --from mac-studio
 $ tunneler ports exclude 5000-5010 --from mac-studio`,
 		Args: usage(cobra.MinimumNArgs(1)),
@@ -120,11 +121,6 @@ $ tunneler ports exclude 5000-5010 --from mac-studio`,
 }
 
 func runPortsAdd(ctx context.Context, fromPeer string, specs []string, offset int, exclude bool) error {
-	peerName, peerAddr, err := resolveOrPromptPeer(ctx, fromPeer, nil)
-	if err != nil {
-		return err
-	}
-
 	rules := make([]portmirror.Rule, 0, len(specs))
 	for _, raw := range specs {
 		sp, ep, lp, err := portmirror.ParsePortSpec(raw)
@@ -138,17 +134,24 @@ func runPortsAdd(ctx context.Context, fromPeer string, specs []string, offset in
 		if err != nil {
 			return usageError{err}
 		}
-		r := portmirror.Rule{
-			Peer:      peerName,
+		rules = append(rules, portmirror.Rule{
 			StartPort: sp,
 			EndPort:   ep,
 			LocalPort: lp,
 			Exclude:   exclude,
-		}
-		if err := r.Validate(); err != nil {
+		})
+	}
+
+	peerName, peerAddr, err := resolveOrPromptPeer(ctx, fromPeer, nil)
+	if err != nil {
+		return err
+	}
+	for i := range rules {
+		rules[i].Peer = peerName
+		if err := rules[i].Validate(); err != nil {
 			return usageError{err}
 		}
-		rules = append(rules, r)
+		rules[i].ID = rules[i].ShortID()
 	}
 
 	cfgPath, err := portsConfigPath()
@@ -165,7 +168,7 @@ func runPortsAdd(ctx context.Context, fromPeer string, specs []string, offset in
 
 	displays := make([]string, 0, len(rules))
 	for _, r := range rules {
-		displays = append(displays, r.Display())
+		displays = append(displays, fmt.Sprintf("%s (%s)", r.Display(), r.ShortID()))
 	}
 
 	action := "Mirroring"
@@ -211,105 +214,445 @@ func runPortsAdd(ctx context.Context, fromPeer string, specs []string, offset in
 
 func portsRemoveCmd() *cobra.Command {
 	var fromPeer string
-	var offset int
 	var removeAll bool
 	cmd := &cobra.Command{
-		Use:     "remove [port|start-end|local:remote]...",
+		Use:     "remove [id|port|start-end|local:remote]...",
 		Aliases: []string{"rm"},
 		Short:   "Stop mirroring ports or ranges",
-		Long: `Remove port mirror or exclude rules for a paired peer.
+		Long: `Remove port mirror or exclude rules.
 
-Pass one or more port specifications to remove specific rules, or --all to
-remove every rule for that peer. Use --offset to match a rule added with
---offset (or pass its LOCAL-LOCAL:REMOTE-REMOTE display form directly). If
---from is omitted in an interactive terminal, you will be prompted to pick
-from known peers.`,
-		Example: `$ tunneler ports remove 9222 --from mac-studio
-$ tunneler ports remove 5000-5999 --from mac-studio
-$ tunneler ports remove 5000-5999 --offset 10000 --from mac-studio
+Pass one or more rule IDs (shown in "tunneler ports list") to remove specific
+rules unambiguously without needing --from, or pass a port/range specification
+when unambiguous. Pass --all to remove every rule for a peer.
+
+Running without arguments in an interactive terminal lets you pick rules to remove.`,
+		Example: `$ tunneler ports remove rule_a1b2c3
+$ tunneler ports remove 9222
+$ tunneler ports remove 5000-5999
 $ tunneler ports remove --all --from mac-studio`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if removeAll && len(args) > 0 {
-				return usageError{errors.New("cannot specify both port arguments and --all")}
-			}
-			if removeAll && offset != 0 {
-				return usageError{errors.New("cannot combine --offset with --all")}
-			}
-			if !removeAll && len(args) == 0 {
-				return usageError{errors.New("specify one or more ports/ranges to remove, or pass --all")}
-			}
-
-			cfgPath, err := portsConfigPath()
-			if err != nil {
-				return err
-			}
-			cfgStore := portmirror.NewConfigStore(cfgPath)
-			existingCfg, err := cfgStore.Load(cmd.Context())
-			if err != nil {
-				return err
-			}
-
-			// Include peers referenced in ports.json so rules for revoked peers can still be removed.
-			var extraPeers []string
-			for _, r := range existingCfg.Rules {
-				if r.Peer != "" {
-					extraPeers = append(extraPeers, r.Peer)
-				}
-			}
-
-			peerName, _, err := resolveOrPromptPeer(cmd.Context(), fromPeer, extraPeers)
-			if err != nil {
-				return err
-			}
-
-			var targets []portmirror.Rule
-			for _, raw := range args {
-				sp, ep, lp, err := portmirror.ParsePortSpec(raw)
-				if err != nil {
-					return usageError{err}
-				}
-				lp, err = portmirror.ApplyOffset(sp, ep, lp, offset)
-				if err != nil {
-					return usageError{err}
-				}
-				targets = append(targets, portmirror.Rule{
-					Peer:      peerName,
-					StartPort: sp,
-					EndPort:   ep,
-					LocalPort: lp,
-				})
-			}
-
-			removed, cfg, err := cfgStore.RemoveRules(cmd.Context(), peerName, targets, removeAll)
-			if err != nil {
-				return err
-			}
-			if removed == 0 {
-				result(map[string]any{
-					"event":   "ports_unchanged",
-					"peer":    peerName,
-					"removed": 0,
-				}, fmt.Sprintf("No matching port rules found for %s.", printable(peerName)))
-				return nil
-			}
-
-			statePath, _ := portsStatePath()
-			_, daemonAlive := waitForDaemonRevision(cmd.Context(), statePath, cfg.Revision, daemonSyncWaitTimeout)
-
-			result(map[string]any{
-				"event":          "ports_removed",
-				"peer":           peerName,
-				"removed":        removed,
-				"daemon_running": daemonAlive,
-				"revision":       cfg.Revision,
-			}, fmt.Sprintf("Removed %d port rule(s) for %s.", removed, printable(peerName)))
-			return nil
+			return runPortsRemove(cmd.Context(), fromPeer, args, removeAll)
 		},
 	}
-	cmd.Flags().StringVar(&fromPeer, "from", "", "paired peer name or ID to remove rules for")
-	cmd.Flags().IntVar(&offset, "offset", 0, "match a rule added with --offset N")
+	cmd.Flags().StringVar(&fromPeer, "from", "", "paired peer name or ID to filter rules by")
 	cmd.Flags().BoolVar(&removeAll, "all", false, "remove all rules for the selected peer")
 	return cmd
+}
+
+func runPortsRemove(ctx context.Context, fromPeer string, args []string, removeAll bool) error {
+	if removeAll && len(args) > 0 {
+		return usageError{errors.New("cannot specify both rule arguments and --all")}
+	}
+	if !removeAll && len(args) == 0 && (!interactive() || outputJSON) {
+		return usageError{errors.New("specify one or more rule IDs or ports/ranges to remove, or pass --all")}
+	}
+
+	targets := make([]portmirror.RemoveTarget, 0, len(args))
+	for _, raw := range args {
+		t, err := portmirror.ParseRemoveTarget(raw)
+		if err != nil {
+			return usageError{err}
+		}
+		targets = append(targets, t)
+	}
+
+	cfgPath, err := portsConfigPath()
+	if err != nil {
+		return err
+	}
+	cfgStore := portmirror.NewConfigStore(cfgPath)
+	existingCfg, err := cfgStore.Load(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Scope candidate rules either to an explicit --from peer or across all peers.
+	var peerFilter string
+	scopeRules := existingCfg.Rules
+	if strings.TrimSpace(fromPeer) != "" {
+		extraPeers := uniqueRulePeerNames(existingCfg.Rules)
+		peerFilter, _, err = resolveOrPromptPeer(ctx, fromPeer, extraPeers)
+		if err != nil {
+			return err
+		}
+		scopeRules = rulesForPeer(existingCfg.Rules, peerFilter)
+		if len(scopeRules) == 0 {
+			result(map[string]any{
+				"event":   "ports_unchanged",
+				"peer":    peerFilter,
+				"removed": 0,
+			}, fmt.Sprintf("No port mirror rules configured for %s.", printable(peerFilter)))
+			return nil
+		}
+	} else if len(scopeRules) == 0 {
+		result(map[string]any{
+			"event":   "ports_unchanged",
+			"removed": 0,
+		}, "No port mirror rules configured.")
+		return nil
+	}
+
+	if removeAll {
+		targetPeer := peerFilter
+		if targetPeer == "" {
+			rulePeers := buildRulePeerChoices(ctx, scopeRules)
+			targetPeer, err = choosePeerForRemove(ctx, rulePeers, "peers with rules")
+			if err != nil {
+				return err
+			}
+		}
+		removedRules, cfg, err := cfgStore.DeletePeerRules(ctx, targetPeer)
+		if err != nil {
+			return err
+		}
+		return reportRemovedRules(ctx, targetPeer, removedRules, nil, cfg.Revision)
+	}
+
+	if len(targets) == 0 {
+		showPeer := peerFilter == "" && len(uniqueRulePeerNames(scopeRules)) > 1
+		title := "Select port rule(s) to remove:"
+		if peerFilter != "" {
+			title = fmt.Sprintf("Select port rule(s) to remove for %s:", printable(peerFilter))
+		}
+		picked, err := promptRuleSelection(ctx, title, scopeRules, showPeer, os.Stdin, os.Stderr)
+		if err != nil {
+			return err
+		}
+		if len(picked) == 0 {
+			payload := map[string]any{
+				"event":   "ports_unchanged",
+				"removed": 0,
+			}
+			if peerFilter != "" {
+				payload["peer"] = peerFilter
+			}
+			result(payload, "No port rules removed.")
+			return nil
+		}
+		removedRules, cfg, err := cfgStore.DeleteRules(ctx, picked)
+		if err != nil {
+			return err
+		}
+		reportPeer := peerFilter
+		if reportPeer == "" {
+			reportPeer = singlePeerName(removedRules)
+		}
+		return reportRemovedRules(ctx, reportPeer, removedRules, nil, cfg.Revision)
+	}
+
+	picked, unmatched, matchedAny, err := resolveRemoveTargets(ctx, peerFilter, scopeRules, targets)
+	if err != nil {
+		return err
+	}
+	if len(picked) == 0 {
+		msg := "No port rules removed."
+		if !matchedAny {
+			msg = formatNoMatchingRulesMessage(peerFilter, scopeRules, targets)
+		}
+		payload := map[string]any{
+			"event":   "ports_unchanged",
+			"removed": 0,
+		}
+		if peerFilter != "" {
+			payload["peer"] = peerFilter
+		}
+		result(payload, msg)
+		return nil
+	}
+
+	removedRules, cfg, err := cfgStore.DeleteRules(ctx, picked)
+	if err != nil {
+		return err
+	}
+	if len(removedRules) == 0 {
+		payload := map[string]any{
+			"event":   "ports_unchanged",
+			"removed": 0,
+		}
+		if peerFilter != "" {
+			payload["peer"] = peerFilter
+		}
+		result(payload, formatNoMatchingRulesMessage(peerFilter, scopeRules, targets))
+		return nil
+	}
+	reportPeer := peerFilter
+	if reportPeer == "" {
+		reportPeer = singlePeerName(removedRules)
+	}
+	return reportRemovedRules(ctx, reportPeer, removedRules, unmatched, cfg.Revision)
+}
+
+func resolveRemoveTargets(ctx context.Context, peerFilter string, scopeRules []portmirror.Rule, targets []portmirror.RemoveTarget) (picked []portmirror.Rule, unmatched []string, matchedAny bool, err error) {
+	seen := make(map[string]bool)
+	for _, target := range targets {
+		matches, ambiguous := portmirror.MatchRemoveTarget(scopeRules, target)
+		if len(matches) == 0 {
+			unmatched = append(unmatched, target.Raw)
+			continue
+		}
+		matchedAny = true
+		chosen := matches
+		if ambiguous {
+			multiPeer := len(uniqueRulePeerNames(matches)) > 1
+			if !interactive() || outputJSON {
+				displays := make([]string, 0, len(matches))
+				for _, r := range matches {
+					if multiPeer {
+						displays = append(displays, fmt.Sprintf("%s (%s: %s)", r.ShortID(), printable(r.Peer), formatRuleLabel(r)))
+					} else {
+						displays = append(displays, fmt.Sprintf("%s (%s)", r.ShortID(), formatRuleLabel(r)))
+					}
+				}
+				hint := fmt.Sprintf(`specify the rule ID (e.g. "tunneler ports remove %s")`, matches[0].ShortID())
+				if multiPeer && peerFilter == "" {
+					hint += " or pass --from <peer>"
+				}
+				if peerFilter != "" {
+					return nil, nil, true, usageError{fmt.Errorf(
+						"multiple rules match %q for %s: %s; %s",
+						target.Raw, peerFilter, strings.Join(displays, ", "), hint,
+					)}
+				}
+				return nil, nil, true, usageError{fmt.Errorf(
+					"multiple rules match %q: %s; %s",
+					target.Raw, strings.Join(displays, ", "), hint,
+				)}
+			}
+			title := fmt.Sprintf("Multiple rules match %q:", printable(target.Raw))
+			if peerFilter != "" {
+				title = fmt.Sprintf("Multiple rules match %q for %s:", printable(target.Raw), printable(peerFilter))
+			}
+			chosen, err = promptRuleSelection(ctx, title, matches, multiPeer, os.Stdin, os.Stderr)
+			if err != nil {
+				return nil, nil, true, err
+			}
+		}
+		for _, r := range chosen {
+			k := r.Key()
+			if !seen[k] {
+				seen[k] = true
+				picked = append(picked, r)
+			}
+		}
+	}
+	return picked, unmatched, matchedAny, nil
+}
+
+func reportRemovedRules(ctx context.Context, peerName string, removedRules []portmirror.Rule, unmatched []string, revision string) error {
+	if len(removedRules) == 0 {
+		payload := map[string]any{
+			"event":   "ports_unchanged",
+			"removed": 0,
+		}
+		msg := "No port rules removed."
+		if peerName != "" {
+			payload["peer"] = peerName
+			msg = fmt.Sprintf("No matching port rules found for %s.", printable(peerName))
+		}
+		result(payload, msg)
+		return nil
+	}
+
+	statePath, _ := portsStatePath()
+	_, daemonAlive := waitForDaemonRevision(ctx, statePath, revision, daemonSyncWaitTimeout)
+
+	noun := "port rule"
+	if len(removedRules) != 1 {
+		noun = "port rules"
+	}
+
+	var b strings.Builder
+	if peerName != "" {
+		labels := make([]string, 0, len(removedRules))
+		for _, r := range removedRules {
+			labels = append(labels, fmt.Sprintf("%s (%s)", r.ShortID(), printable(formatRuleLabel(r))))
+		}
+		fmt.Fprintf(&b, "Removed %d %s for %s: %s", len(removedRules), noun, printable(peerName), strings.Join(labels, ", "))
+	} else {
+		labels := make([]string, 0, len(removedRules))
+		for _, r := range removedRules {
+			labels = append(labels, fmt.Sprintf("%s (%s: %s)", r.ShortID(), printable(r.Peer), printable(formatRuleLabel(r))))
+		}
+		fmt.Fprintf(&b, "Removed %d %s: %s", len(removedRules), noun, strings.Join(labels, ", "))
+	}
+	if len(unmatched) > 0 {
+		printed := make([]string, 0, len(unmatched))
+		for _, u := range unmatched {
+			printed = append(printed, printable(u))
+		}
+		fmt.Fprintf(&b, "\nNote: no matching rule found for: %s", strings.Join(printed, ", "))
+	}
+
+	payload := map[string]any{
+		"event":          "ports_removed",
+		"removed":        len(removedRules),
+		"removed_rules":  removedRules,
+		"daemon_running": daemonAlive,
+		"revision":       revision,
+	}
+	if peerName != "" {
+		payload["peer"] = peerName
+	}
+	result(payload, b.String())
+	return nil
+}
+
+func formatRuleLabel(r portmirror.Rule) string {
+	if r.Exclude {
+		return "exclude " + r.Display()
+	}
+	return r.Display()
+}
+
+func ruleKind(r portmirror.Rule) string {
+	if r.Exclude {
+		return "exclude"
+	}
+	if r.IsRange() {
+		return "range"
+	}
+	return "mirror"
+}
+
+func formatNoMatchingRulesMessage(peerName string, rules []portmirror.Rule, targets []portmirror.RemoveTarget) string {
+	var b strings.Builder
+	if peerName != "" {
+		fmt.Fprintf(&b, "No matching port rules found for %s.", printable(peerName))
+	} else {
+		b.WriteString("No matching port rules found.")
+	}
+	if len(rules) > 0 {
+		b.WriteString("\nConfigured rules:")
+		showPeer := peerName == "" && len(uniqueRulePeerNames(rules)) > 1
+		w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		for _, r := range rules {
+			if showPeer {
+				fmt.Fprintf(w, "\n  %s\t%s\t%s\t%s", r.ShortID(), printable(r.Peer), ruleKind(r), r.Display())
+			} else {
+				fmt.Fprintf(w, "\n  %s\t%s\t%s", r.ShortID(), ruleKind(r), r.Display())
+			}
+		}
+		w.Flush()
+	}
+	if tip := rangeExcludeTip(rules, targets); tip != "" {
+		fmt.Fprintf(&b, "\nTip: %s", tip)
+	}
+	return b.String()
+}
+
+// rangeExcludeTip returns a helpful hint if any target is a port or sub-range
+// contained inside a configured range rule, translating local ports back to the
+// remote port expected by "tunneler ports exclude".
+func rangeExcludeTip(rules []portmirror.Rule, targets []portmirror.RemoveTarget) string {
+	multiPeer := len(uniqueRulePeerNames(rules)) > 1
+	for _, target := range targets {
+		if target.RuleID != "" || target.ExactMapping {
+			continue
+		}
+		for _, r := range rules {
+			if r.Exclude || !r.IsRange() {
+				continue
+			}
+			var spec string
+			if target.StartPort >= r.StartPort && target.EndPort <= r.EndPort {
+				spec = formatPortBounds(target.StartPort, target.EndPort)
+			} else {
+				localStart := r.EffectiveLocalPort()
+				localEnd := r.LocalPortFor(r.EndPort)
+				if target.StartPort >= localStart && target.EndPort <= localEnd {
+					remoteStart := target.StartPort - r.Offset()
+					remoteEnd := target.EndPort - r.Offset()
+					spec = formatPortBounds(remoteStart, remoteEnd)
+				}
+			}
+			if spec != "" {
+				if multiPeer {
+					return fmt.Sprintf(`to stop mirroring ports inside a range, use "tunneler ports exclude %s --from %s".`, spec, printable(r.Peer))
+				}
+				return fmt.Sprintf(`to stop mirroring ports inside a range, use "tunneler ports exclude %s".`, spec)
+			}
+		}
+	}
+	return ""
+}
+
+func rulesForPeer(rules []portmirror.Rule, peerName string) []portmirror.Rule {
+	var out []portmirror.Rule
+	for _, r := range rules {
+		if strings.EqualFold(strings.TrimSpace(r.Peer), strings.TrimSpace(peerName)) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func uniqueRulePeerNames(rules []portmirror.Rule) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, r := range rules {
+		trimmed := strings.TrimSpace(r.Peer)
+		if trimmed == "" {
+			continue
+		}
+		k := strings.ToLower(trimmed)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, trimmed)
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return out
+}
+
+func singlePeerName(rules []portmirror.Rule) string {
+	names := uniqueRulePeerNames(rules)
+	if len(names) == 1 {
+		return names[0]
+	}
+	return ""
+}
+
+func buildRulePeerChoices(ctx context.Context, rules []portmirror.Rule) []peerChoice {
+	names := uniqueRulePeerNames(rules)
+	addrByPeer := make(map[string]string)
+	if storePath, err := agentStatePath(); err == nil {
+		store := authpeer.NewStore(storePath)
+		if c, loadErr := loadClient(); loadErr == nil {
+			adoptLegacyPeerState(ctx, store, c)
+		}
+		if peers, err := store.ListPeers(ctx); err == nil {
+			for _, p := range peers {
+				addrByPeer[strings.ToLower(strings.TrimSpace(p.Name))] = p.ReachableAddress()
+			}
+		}
+	}
+	choices := make([]peerChoice, 0, len(names))
+	for _, name := range names {
+		choices = append(choices, peerChoice{
+			name:    name,
+			address: addrByPeer[strings.ToLower(name)],
+		})
+	}
+	return choices
+}
+
+func choosePeerForRemove(ctx context.Context, choices []peerChoice, label string) (string, error) {
+	if len(choices) == 0 {
+		return "", errors.New("no peers with port rules found")
+	}
+	if len(choices) == 1 {
+		return choices[0].name, nil
+	}
+	if !interactive() || outputJSON {
+		return "", usageError{fmt.Errorf("--from <peer> is required (%s: %s)", label, formatPeerChoiceNames(choices))}
+	}
+	picked, err := promptPeerChoiceCtx(ctx, choices, os.Stdin, os.Stderr)
+	if err != nil {
+		return "", err
+	}
+	return picked.name, nil
 }
 
 func portsListCmd() *cobra.Command {
@@ -398,15 +741,9 @@ func portsListCmd() *cobra.Command {
 			if len(rules) > 0 {
 				fmt.Println("RULES")
 				w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-				fmt.Fprintln(w, "PEER\tTYPE\tPORTS")
+				fmt.Fprintln(w, "ID\tPEER\tTYPE\tPORTS")
 				for _, r := range rules {
-					kind := "mirror"
-					if r.Exclude {
-						kind = "exclude"
-					} else if r.IsRange() {
-						kind = "range"
-					}
-					fmt.Fprintf(w, "%s\t%s\t%s\n", printable(r.Peer), kind, r.Display())
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.ShortID(), printable(r.Peer), ruleKind(r), r.Display())
 				}
 				w.Flush()
 			}
@@ -873,9 +1210,10 @@ type peerChoice struct {
 }
 
 // resolveOrPromptPeer resolves an explicit --from flag against paired peers in
-// agent.json, or prompts interactively when --from is omitted at a terminal.
-// In non-interactive or JSON mode, omitting --from returns a clear usageError
-// listing the available peers.
+// agent.json, automatically selects the peer when only one choice exists, or
+// prompts interactively when multiple peers exist at a terminal.
+// In non-interactive or JSON mode with multiple peers, omitting --from returns
+// a clear usageError listing the available peers.
 func resolveOrPromptPeer(ctx context.Context, fromPeer string, extraPeerNames []string) (name, address string, err error) {
 	storePath, err := agentStatePath()
 	if err != nil {
@@ -920,14 +1258,12 @@ func resolveOrPromptPeer(ctx context.Context, fromPeer string, extraPeerNames []
 	if query != "" {
 		if resolved, err := store.ResolvePeer(ctx, query); err == nil && resolved != nil {
 			return resolved.Name, resolved.ReachableAddress(), nil
-		} else if len(extraPeerNames) > 0 {
+		} else {
 			for _, extra := range extraPeerNames {
 				if strings.EqualFold(strings.TrimSpace(extra), query) {
 					return strings.TrimSpace(extra), "", nil
 				}
 			}
-			return "", "", err
-		} else {
 			if len(choices) > 0 {
 				return "", "", fmt.Errorf("%w (paired peers: %s)", err, formatPeerChoiceNames(choices))
 			}
@@ -938,12 +1274,15 @@ func resolveOrPromptPeer(ctx context.Context, fromPeer string, extraPeerNames []
 	if len(choices) == 0 {
 		return "", "", errors.New("no paired machines found; pair one first with \"tunneler auth login --via\" or \"tunneler serve pair\"")
 	}
+	if len(choices) == 1 {
+		return choices[0].name, choices[0].address, nil
+	}
 
 	if !interactive() || outputJSON {
 		return "", "", usageError{fmt.Errorf("--from <peer> is required (paired peers: %s)", formatPeerChoiceNames(choices))}
 	}
 
-	picked, err := promptPeerChoice(choices, os.Stdin, os.Stderr)
+	picked, err := promptPeerChoiceCtx(ctx, choices, os.Stdin, os.Stderr)
 	if err != nil {
 		return "", "", err
 	}
@@ -958,7 +1297,32 @@ func formatPeerChoiceNames(choices []peerChoice) string {
 	return strings.Join(names, ", ")
 }
 
+func readPromptLine(ctx context.Context, in io.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type readResult struct {
+		line string
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		line, err := bufio.NewReader(in).ReadString('\n')
+		ch <- readResult{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		return res.line, res.err
+	}
+}
+
 func promptPeerChoice(choices []peerChoice, in io.Reader, out io.Writer) (peerChoice, error) {
+	return promptPeerChoiceCtx(context.Background(), choices, in, out)
+}
+
+func promptPeerChoiceCtx(ctx context.Context, choices []peerChoice, in io.Reader, out io.Writer) (peerChoice, error) {
 	if len(choices) == 0 {
 		return peerChoice{}, errors.New("no paired peers available")
 	}
@@ -976,10 +1340,19 @@ func promptPeerChoice(choices []peerChoice, in io.Reader, out io.Writer) (peerCh
 		fmt.Fprintf(out, "Peer [1-%d]: ", len(choices))
 	}
 
-	reader := bufio.NewReader(in)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return peerChoice{}, err
+	line, err := readPromptLine(ctx, in)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintln(out)
+			return peerChoice{}, err
+		}
+		if errors.Is(err, io.EOF) && line == "" {
+			fmt.Fprintln(out)
+			return peerChoice{}, usageError{errors.New("no peer selected; pass --from <peer>")}
+		}
+		if !errors.Is(err, io.EOF) {
+			return peerChoice{}, err
+		}
 	}
 	answer := strings.TrimSpace(line)
 	if answer == "" {
@@ -1000,6 +1373,101 @@ func promptPeerChoice(choices []peerChoice, in io.Reader, out io.Writer) (peerCh
 		}
 	}
 	return peerChoice{}, usageError{fmt.Errorf("unknown peer %q", answer)}
+}
+
+func promptRuleSelection(ctx context.Context, title string, rules []portmirror.Rule, showPeer bool, in io.Reader, out io.Writer) ([]portmirror.Rule, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	fmt.Fprintln(out, title)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for i, r := range rules {
+		if showPeer {
+			fmt.Fprintf(w, "  %d)\t%s\t%s\t%s\t%s\n", i+1, r.ShortID(), printable(r.Peer), ruleKind(r), r.Display())
+		} else {
+			fmt.Fprintf(w, "  %d)\t%s\t%s\t%s\n", i+1, r.ShortID(), ruleKind(r), r.Display())
+		}
+	}
+	w.Flush()
+	if len(rules) == 1 {
+		fmt.Fprintf(out, "Remove rule? [1/N]: ")
+	} else {
+		fmt.Fprintf(out, "Rule [1-%d, ID, comma-separated, all, or Enter to cancel]: ", len(rules))
+	}
+
+	line, err := readPromptLine(ctx, in)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintln(out)
+			return nil, err
+		}
+		if errors.Is(err, io.EOF) && line == "" {
+			fmt.Fprintln(out)
+			return nil, nil
+		}
+		if !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+	}
+
+	answer := strings.TrimSpace(line)
+	if answer == "" || strings.EqualFold(answer, "n") || strings.EqualFold(answer, "no") {
+		return nil, nil
+	}
+	if strings.EqualFold(answer, "all") || strings.EqualFold(answer, "*") {
+		return slices.Clone(rules), nil
+	}
+	if len(rules) == 1 && (strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")) {
+		return []portmirror.Rule{rules[0]}, nil
+	}
+
+	tokens := strings.FieldsFunc(answer, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	selected := make([]portmirror.Rule, 0, len(tokens))
+	seen := make(map[string]bool, len(tokens))
+	for _, tok := range tokens {
+		if n, err := strconv.Atoi(tok); err == nil && n >= 1 && n <= len(rules) {
+			r := rules[n-1]
+			if !seen[r.Key()] {
+				seen[r.Key()] = true
+				selected = append(selected, r)
+			}
+			continue
+		}
+		if target, err := portmirror.ParseRemoveTarget(tok); err == nil && target.RuleID != "" {
+			matches, ambiguous := portmirror.MatchRemoveTarget(rules, target)
+			if ambiguous {
+				return nil, usageError{fmt.Errorf("ambiguous rule ID %q", tok)}
+			}
+			if len(matches) == 1 {
+				r := matches[0]
+				if !seen[r.Key()] {
+					seen[r.Key()] = true
+					selected = append(selected, r)
+				}
+				continue
+			}
+		}
+		matched := false
+		for _, r := range rules {
+			if strings.EqualFold(r.Display(), tok) || strings.EqualFold(formatRuleLabel(r), tok) {
+				if !seen[r.Key()] {
+					seen[r.Key()] = true
+					selected = append(selected, r)
+				}
+				matched = true
+			}
+		}
+		if matched {
+			continue
+		}
+		if n, err := strconv.Atoi(tok); err == nil {
+			return nil, usageError{fmt.Errorf("selection %d out of range (1-%d)", n, len(rules))}
+		}
+		return nil, usageError{fmt.Errorf("invalid rule selection %q", tok)}
+	}
+	return selected, nil
 }
 
 // waitForDaemonRevision waits briefly for a running tunneler serve daemon to
