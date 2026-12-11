@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -1012,5 +1013,196 @@ func TestFetchPeerMirrorsEndToEndIsolation(t *testing.T) {
 	})
 	if err != nil || !npView.Unsupported {
 		t.Fatalf("FetchPeerMirrors(--no-ports) = (%+v, %v), want Unsupported=true", npView, err)
+	}
+}
+
+func TestRuleShortIDAndLegacyLoad(t *testing.T) {
+	r1 := Rule{Peer: "studio", StartPort: 1025, EndPort: 22900, LocalPort: 31025}
+	r1Upper := Rule{Peer: "STUDIO", StartPort: 1025, EndPort: 22900, LocalPort: 31025}
+	if r1.ShortID() != r1Upper.ShortID() {
+		t.Fatalf("ShortID should be case-insensitive on peer: %q vs %q", r1.ShortID(), r1Upper.ShortID())
+	}
+	if !strings.HasPrefix(r1.ShortID(), "rule_") || len(r1.ShortID()) != 11 {
+		t.Fatalf("unexpected ShortID format: %q", r1.ShortID())
+	}
+
+	rSame := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000}
+	rSameExplicit := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000, LocalPort: 5000}
+	rExclude := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000, Exclude: true}
+	rOtherPeer := Rule{Peer: "linux", StartPort: 5000, EndPort: 5000}
+	if rSame.ShortID() != rSameExplicit.ShortID() {
+		t.Fatalf("canonical 1:1 rule should have identical ShortID: %q vs %q", rSame.ShortID(), rSameExplicit.ShortID())
+	}
+	if rSame.ShortID() == rExclude.ShortID() {
+		t.Fatalf("mirror and exclude on same port should have distinct ShortIDs: %q", rSame.ShortID())
+	}
+	if rSame.ShortID() == rOtherPeer.ShortID() {
+		t.Fatalf("rules on different peers should have distinct ShortIDs: %q", rSame.ShortID())
+	}
+
+	// Legacy ports.json without "id" field automatically gets ID populated on Load.
+	cfgPath := filepath.Join(t.TempDir(), "ports.json")
+	legacy := `{"rules":[{"peer":"studio","start_port":1025,"end_port":22900,"local_port":31025}],"revision":"rev1"}`
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("WriteFile legacy ports.json: %v", err)
+	}
+	cfg, err := NewConfigStore(cfgPath).Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load legacy ports.json: %v", err)
+	}
+	if len(cfg.Rules) != 1 || cfg.Rules[0].ID != r1.ShortID() {
+		t.Fatalf("loaded legacy rule ID = %q, want %q", cfg.Rules[0].ID, r1.ShortID())
+	}
+}
+
+func TestMatchRemoveTarget(t *testing.T) {
+	offsetRange := Rule{Peer: "studio", StartPort: 1025, EndPort: 22900, LocalPort: 31025}
+	plainRange := Rule{Peer: "studio", StartPort: 5000, EndPort: 5999}
+	offsetRangeSameRemote := Rule{Peer: "studio", StartPort: 5000, EndPort: 5999, LocalPort: 15000}
+	remapA := Rule{Peer: "studio", StartPort: 5432, EndPort: 5432, LocalPort: 15432}
+	remapB := Rule{Peer: "studio", StartPort: 5432, EndPort: 5432, LocalPort: 25432}
+	remapChain := Rule{Peer: "studio", StartPort: 6432, EndPort: 6432, LocalPort: 5432}
+	mirror5000 := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000}
+	excl5000 := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000, Exclude: true}
+	otherPeer9222 := Rule{Peer: "linux", StartPort: 9222, EndPort: 9222}
+	studio9222 := Rule{Peer: "studio", StartPort: 9222, EndPort: 9222}
+
+	mustTarget := func(raw string) RemoveTarget {
+		t.Helper()
+		target, err := ParseRemoveTarget(raw)
+		if err != nil {
+			t.Fatalf("ParseRemoveTarget(%q): %v", raw, err)
+		}
+		return target
+	}
+
+	// Invalid targets fail parsing.
+	for _, bad := range []string{"", "rule_", "rule_a", "rule_zzzz", "not-a-port", "123456"} {
+		if _, err := ParseRemoveTarget(bad); err == nil {
+			t.Errorf("ParseRemoveTarget(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Bare 6-char hex containing a letter parses as a rule ID.
+	if target := mustTarget("4f8a2c"); target.RuleID != "rule_4f8a2c" {
+		t.Fatalf("ParseRemoveTarget(4f8a2c).RuleID = %q, want rule_4f8a2c", target.RuleID)
+	}
+
+	// Exact rule ID, uppercase rule ID, and unique prefix match unambiguously.
+	offsetID := offsetRange.ShortID()
+	for _, raw := range []string{offsetID, strings.ToUpper(offsetID), offsetID[:8]} {
+		got, amb := MatchRemoveTarget([]Rule{offsetRange, plainRange, remapA}, mustTarget(raw))
+		if amb || len(got) != 1 || got[0].Key() != offsetRange.Key() {
+			t.Errorf("MatchRemoveTarget(by ID %q) = (%+v, %v), want [offsetRange], false", raw, got, amb)
+		}
+	}
+
+	// Rule ID unambiguously selects one rule even when ports match across peers or mirror/exclude.
+	got, amb := MatchRemoveTarget([]Rule{studio9222, otherPeer9222}, mustTarget(otherPeer9222.ShortID()))
+	if amb || len(got) != 1 || got[0].Key() != otherPeer9222.Key() {
+		t.Fatalf("MatchRemoveTarget(cross-peer ID) = (%+v, %v), want otherPeer9222", got, amb)
+	}
+	got, amb = MatchRemoveTarget([]Rule{mirror5000, excl5000}, mustTarget(excl5000.ShortID()))
+	if amb || len(got) != 1 || got[0].Key() != excl5000.Key() {
+		t.Fatalf("MatchRemoveTarget(exclude ID) = (%+v, %v), want excl5000", got, amb)
+	}
+
+	// Offset range matched by remote range, local range, and explicit local:remote.
+	for _, raw := range []string{"1025-22900", "31025-52900", "31025-52900:1025-22900"} {
+		got, amb := MatchRemoveTarget([]Rule{offsetRange}, mustTarget(raw))
+		if amb || len(got) != 1 || got[0].Key() != offsetRange.Key() {
+			t.Errorf("MatchRemoveTarget(offsetRange, %q) = (%+v, %v), want [offsetRange], false", raw, got, amb)
+		}
+	}
+
+	// Single ports inside a range and wrong explicit local:remote do NOT match.
+	for _, raw := range []string{"5373", "35373", "1025-22900:1025-22900", "rule_deadbe"} {
+		got, amb := MatchRemoveTarget([]Rule{offsetRange}, mustTarget(raw))
+		if amb || len(got) != 0 {
+			t.Errorf("MatchRemoveTarget(offsetRange, %q) = (%+v, %v), want empty", raw, got, amb)
+		}
+	}
+
+	// Exact 1:1 rule takes precedence over remapped rule sharing the same remote range.
+	got, amb = MatchRemoveTarget([]Rule{plainRange, offsetRangeSameRemote}, mustTarget("5000-5999"))
+	if amb || len(got) != 1 || got[0].Key() != plainRange.Key() {
+		t.Fatalf("exact 1:1 precedence = (%+v, %v), want plainRange", got, amb)
+	}
+	// Local range still unambiguously selects the offset rule.
+	got, amb = MatchRemoveTarget([]Rule{plainRange, offsetRangeSameRemote}, mustTarget("15000-15999"))
+	if amb || len(got) != 1 || got[0].Key() != offsetRangeSameRemote.Key() {
+		t.Fatalf("local range match = (%+v, %v), want offsetRangeSameRemote", got, amb)
+	}
+
+	// Two remapped rules sharing the same remote port -> ambiguous on remote, unambiguous on local or ID.
+	got, amb = MatchRemoveTarget([]Rule{remapA, remapB}, mustTarget("5432"))
+	if !amb || len(got) != 2 {
+		t.Fatalf("ambiguous remote match = (%+v, %v), want 2 matches, ambiguous=true", got, amb)
+	}
+	got, amb = MatchRemoveTarget([]Rule{remapA, remapB}, mustTarget("15432"))
+	if amb || len(got) != 1 || got[0].Key() != remapA.Key() {
+		t.Fatalf("local port match = (%+v, %v), want remapA", got, amb)
+	}
+
+	// Remote of one rule equals local of another -> ambiguous.
+	got, amb = MatchRemoveTarget([]Rule{remapA, remapChain}, mustTarget("5432"))
+	if !amb || len(got) != 2 {
+		t.Fatalf("cross remote/local match = (%+v, %v), want 2 matches, ambiguous=true", got, amb)
+	}
+
+	// Same port mirrored on two peers -> ambiguous without --from or rule ID.
+	got, amb = MatchRemoveTarget([]Rule{studio9222, otherPeer9222}, mustTarget("9222"))
+	if !amb || len(got) != 2 {
+		t.Fatalf("cross-peer port match = (%+v, %v), want 2 matches, ambiguous=true", got, amb)
+	}
+
+	// Mirror and exclude on same port -> ambiguous by port, unambiguous by ID.
+	got, amb = MatchRemoveTarget([]Rule{mirror5000, excl5000}, mustTarget("5000"))
+	if !amb || len(got) != 2 {
+		t.Fatalf("mirror+exclude port match = (%+v, %v), want 2 matches, ambiguous=true", got, amb)
+	}
+
+	// Exclude rule matched by exact port when unique.
+	got, amb = MatchRemoveTarget([]Rule{offsetRange, excl5000}, mustTarget("5000"))
+	if amb || len(got) != 1 || got[0].Key() != excl5000.Key() {
+		t.Fatalf("exclude match = (%+v, %v), want excl5000", got, amb)
+	}
+}
+
+func TestConfigStoreDeleteRules(t *testing.T) {
+	ctx := context.Background()
+	store := NewConfigStore(filepath.Join(t.TempDir(), "ports.json"))
+
+	rMirror := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000}
+	rExclude := Rule{Peer: "studio", StartPort: 5000, EndPort: 5000, Exclude: true}
+	rOffset := Rule{Peer: "studio", StartPort: 1025, EndPort: 22900, LocalPort: 31025}
+	rOther := Rule{Peer: "linux", StartPort: 9222, EndPort: 9222}
+
+	if _, err := store.AddRules(ctx, rMirror, rExclude, rOffset, rOther); err != nil {
+		t.Fatalf("AddRules: %v", err)
+	}
+
+	// DeleteRules removes only the exact key (exclude 5000, leaving mirror 5000 intact).
+	removed, cfg, err := store.DeleteRules(ctx, []Rule{rExclude})
+	if err != nil {
+		t.Fatalf("DeleteRules: %v", err)
+	}
+	if len(removed) != 1 || removed[0].Key() != rExclude.Key() {
+		t.Fatalf("removed = %+v, want [rExclude]", removed)
+	}
+	if len(cfg.Rules) != 3 {
+		t.Fatalf("remaining rules = %d, want 3: %+v", len(cfg.Rules), cfg.Rules)
+	}
+
+	// DeletePeerRules removes all remaining studio rules without touching linux.
+	removed, cfg, err = store.DeletePeerRules(ctx, "studio")
+	if err != nil {
+		t.Fatalf("DeletePeerRules: %v", err)
+	}
+	if len(removed) != 2 {
+		t.Fatalf("DeletePeerRules removed %d, want 2: %+v", len(removed), removed)
+	}
+	if len(cfg.Rules) != 1 || cfg.Rules[0].Peer != "linux" {
+		t.Fatalf("remaining rules = %+v, want only linux", cfg.Rules)
 	}
 }

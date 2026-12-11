@@ -5,6 +5,8 @@ package portmirror
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +27,7 @@ const (
 
 // Rule configures port mirroring or exclusion for a paired peer.
 type Rule struct {
+	ID        string `json:"id,omitempty"`
 	Peer      string `json:"peer"`
 	StartPort int    `json:"start_port"`
 	EndPort   int    `json:"end_port"`
@@ -83,6 +86,13 @@ func (r Rule) Key() string {
 		lp = 0
 	}
 	return fmt.Sprintf("%s|%t|%d|%d|%d", strings.ToLower(strings.TrimSpace(r.Peer)), r.Exclude, r.StartPort, r.EndPort, lp)
+}
+
+// ShortID returns a stable, short identifier for r (e.g. "rule_4f8a2c") derived
+// deterministically from r.Key().
+func (r Rule) ShortID() string {
+	sum := sha256.Sum256([]byte(r.Key()))
+	return "rule_" + hex.EncodeToString(sum[:3])
 }
 
 // Validate checks that r has a non-empty peer and valid TCP port bounds.
@@ -278,6 +288,7 @@ func (s *ConfigStore) AddRules(ctx context.Context, incoming ...Rule) (Config, e
 		if r.LocalPort == r.StartPort {
 			r.LocalPort = 0
 		}
+		r.ID = r.ShortID()
 		k := r.Key()
 		found := false
 		for i := range cfg.Rules {
@@ -351,6 +362,206 @@ func (s *ConfigStore) RemoveRules(ctx context.Context, peer string, targets []Ru
 	return removed, cfg, nil
 }
 
+// RemoveTarget describes a parsed argument to "tunneler ports remove": either a
+// short rule ID / prefix (e.g. "rule_4f8a2c") or a port specification (e.g. "9222",
+// "5000-5999", or "15000-15999:5000-5999").
+type RemoveTarget struct {
+	Raw          string
+	RuleID       string // non-empty when targeting a rule ID or prefix (lowercased, with "rule_" prefix)
+	StartPort    int
+	EndPort      int
+	LocalPort    int
+	ExactMapping bool // true when explicit local:remote was specified
+}
+
+// ParseRemoveTarget parses a rule ID (e.g. "rule_4f8a2c", unique prefix "rule_4f8a",
+// or 6-char hex with letters "4f8a2c") or a port specification.
+func ParseRemoveTarget(raw string) (RemoveTarget, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return RemoveTarget{}, errors.New("rule ID or port specification cannot be empty")
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "rule_") {
+		hexPart := lower[len("rule_"):]
+		if len(hexPart) >= 2 && isHexString(hexPart) {
+			return RemoveTarget{Raw: s, RuleID: lower}, nil
+		}
+		return RemoveTarget{}, fmt.Errorf("invalid rule ID %q (expected rule_<hex>)", raw)
+	}
+	if len(lower) == 6 && isHexString(lower) && hasHexLetter(lower) {
+		return RemoveTarget{Raw: s, RuleID: "rule_" + lower}, nil
+	}
+	sp, ep, lp, err := ParsePortSpec(s)
+	if err != nil {
+		return RemoveTarget{}, fmt.Errorf("invalid rule ID or port specification %q: %w", raw, err)
+	}
+	return RemoveTarget{
+		Raw:          s,
+		StartPort:    sp,
+		EndPort:      ep,
+		LocalPort:    lp,
+		ExactMapping: strings.Contains(s, ":"),
+	}, nil
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasHexLetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'f' {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchRemoveTarget finds rules matching target.
+//
+// Rule ID targets match exact ShortIDs first, falling back to ShortID prefix
+// matches. Explicit local:remote targets match rules with the exact same remote
+// and local bounds. Bare port/range targets prefer exact 1:1 rules and otherwise
+// match remapped/offset rules whose remote OR local bounds equal target.
+// ambiguous is true whenever more than one rule matches.
+func MatchRemoveTarget(rules []Rule, target RemoveTarget) (matches []Rule, ambiguous bool) {
+	if target.RuleID != "" {
+		var exact []Rule
+		var prefix []Rule
+		for _, r := range rules {
+			id := strings.ToLower(r.ShortID())
+			if id == target.RuleID {
+				exact = append(exact, r)
+			} else if strings.HasPrefix(id, target.RuleID) {
+				prefix = append(prefix, r)
+			}
+		}
+		if len(exact) > 0 {
+			return exact, len(exact) > 1
+		}
+		return prefix, len(prefix) > 1
+	}
+
+	if target.ExactMapping {
+		wantLocal := target.LocalPort
+		if wantLocal == 0 {
+			wantLocal = target.StartPort
+		}
+		for _, r := range rules {
+			if r.StartPort == target.StartPort && r.EndPort == target.EndPort && r.EffectiveLocalPort() == wantLocal {
+				matches = append(matches, r)
+			}
+		}
+		return matches, len(matches) > 1
+	}
+
+	var exact []Rule
+	var remapped []Rule
+	for _, r := range rules {
+		if r.Offset() == 0 {
+			if r.StartPort == target.StartPort && r.EndPort == target.EndPort {
+				exact = append(exact, r)
+			}
+			continue
+		}
+		remoteMatch := r.StartPort == target.StartPort && r.EndPort == target.EndPort
+		localMatch := !r.Exclude && r.EffectiveLocalPort() == target.StartPort && r.LocalPortFor(r.EndPort) == target.EndPort
+		if remoteMatch || localMatch {
+			remapped = append(remapped, r)
+		}
+	}
+	if len(exact) > 0 {
+		return exact, len(exact) > 1
+	}
+	return remapped, len(remapped) > 1
+}
+
+// DeleteRules removes the exact rules identified by targets (matched by Rule.Key)
+// from ports.json and returns the rules that were removed along with the saved Config.
+func (s *ConfigStore) DeleteRules(ctx context.Context, targets []Rule) ([]Rule, Config, error) {
+	if len(targets) == 0 {
+		cfg, err := s.Load(ctx)
+		return nil, cfg, err
+	}
+	want := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		want[t.Key()] = true
+	}
+	unlock, err := lockFile(ctx, s.path)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	defer unlock()
+
+	cfg, err := readConfig(s.path)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	var kept []Rule
+	var removed []Rule
+	for _, existing := range cfg.Rules {
+		if want[existing.Key()] {
+			removed = append(removed, existing)
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if len(removed) > 0 {
+		cfg.Rules = kept
+		cfg.Revision = rand.Text()
+		if err := writeJSONAtomic(s.path, cfg, 0o600); err != nil {
+			return nil, Config{}, err
+		}
+	}
+	return removed, cfg, nil
+}
+
+// DeletePeerRules removes every rule for peer from ports.json and returns the
+// removed rules along with the saved Config.
+func (s *ConfigStore) DeletePeerRules(ctx context.Context, peer string) ([]Rule, Config, error) {
+	peerNorm := strings.ToLower(strings.TrimSpace(peer))
+	if peerNorm == "" {
+		return nil, Config{}, errors.New("peer is required")
+	}
+	unlock, err := lockFile(ctx, s.path)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	defer unlock()
+
+	cfg, err := readConfig(s.path)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	var kept []Rule
+	var removed []Rule
+	for _, existing := range cfg.Rules {
+		if strings.ToLower(strings.TrimSpace(existing.Peer)) == peerNorm {
+			removed = append(removed, existing)
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if len(removed) > 0 {
+		cfg.Rules = kept
+		cfg.Revision = rand.Text()
+		if err := writeJSONAtomic(s.path, cfg, 0o600); err != nil {
+			return nil, Config{}, err
+		}
+	}
+	return removed, cfg, nil
+}
+
 func sortRules(rules []Rule) {
 	slices.SortFunc(rules, func(a, b Rule) int {
 		if c := strings.Compare(strings.ToLower(a.Peer), strings.ToLower(b.Peer)); c != 0 {
@@ -393,6 +604,9 @@ func readConfig(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	for i := range cfg.Rules {
+		cfg.Rules[i].ID = cfg.Rules[i].ShortID()
 	}
 	return cfg, nil
 }

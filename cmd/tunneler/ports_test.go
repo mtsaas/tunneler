@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -251,12 +252,13 @@ func TestPortsCLIOffset(t *testing.T) {
 	}
 
 	// Add range with positive --offset.
+	firstRule := portmirror.Rule{Peer: "mac-studio", StartPort: 5000, EndPort: 5999, LocalPort: 15000}
 	stdout, stderr, status := runCLIWithHome(t, "ports", "add", "5000-5999", "--offset", "10000", "--from", "mac-studio")
 	if status != 0 {
 		t.Fatalf("ports add --offset failed (status=%d): stderr=%s", status, stderr)
 	}
-	if !strings.Contains(stdout, "15000-15999:5000-5999") {
-		t.Fatalf("expected offset range display in stdout, got: %s", stdout)
+	if !strings.Contains(stdout, "15000-15999:5000-5999") || !strings.Contains(stdout, firstRule.ShortID()) {
+		t.Fatalf("expected offset range display and rule ID in stdout, got: %s", stdout)
 	}
 
 	// Add range with negative --offset.
@@ -280,10 +282,16 @@ func TestPortsCLIOffset(t *testing.T) {
 		t.Fatalf("add out-of-bounds --offset status = %d, want 2", status)
 	}
 
-	// Remove first rule using --offset.
-	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "5000-5999", "--offset", "10000", "--from", "mac-studio")
-	if status != 0 || !strings.Contains(stdout, "Removed 1") {
-		t.Fatalf("ports remove --offset: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	// --offset is not a flag on ports remove (use rule ID or port/range spec instead).
+	_, stderr, status = runCLIWithHome(t, "ports", "remove", "5000-5999", "--offset", "10000", "--from", "mac-studio")
+	if status == 0 || !strings.Contains(stderr, "unknown flag: --offset") {
+		t.Fatalf("ports remove --offset should fail as unknown flag: status=%d stderr=%q", status, stderr)
+	}
+
+	// Remove first rule using its short rule ID (without --from).
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", firstRule.ShortID())
+	if status != 0 || !strings.Contains(stdout, "Removed 1") || !strings.Contains(stdout, firstRule.ShortID()) {
+		t.Fatalf("ports remove by ID: status=%d stdout=%q stderr=%q", status, stdout, stderr)
 	}
 
 	// Remove second rule using its displayed LOCAL-LOCAL:REMOTE-REMOTE spec.
@@ -514,5 +522,270 @@ func TestPortsResolveCLI(t *testing.T) {
 	_, stderr, status = runCLIWithHome(t, "ports", "resolve", "5173", "--peer", "no-such-peer")
 	if status == 0 || !strings.Contains(stderr, "macbook-pro") || !strings.Contains(stderr, "desktop") {
 		t.Fatalf("unknown --peer: status=%d stderr=%s", status, stderr)
+	}
+}
+
+func TestPortsRemoveUX(t *testing.T) {
+	cfgDir := setupTestConfigHome(t)
+	ctx := context.Background()
+
+	store := authpeer.NewStore(filepath.Join(cfgDir, "agent.json"))
+	_, _, _, err := store.EnsureIdentityPEM(ctx, "macbook")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	cert1, key1, err := authpeer.GenerateIdentity("Clarks-Mac-Studio.local")
+	if err != nil {
+		t.Fatalf("GenerateIdentity(studio): %v", err)
+	}
+	_, fp1, err := authpeer.ParseIdentity(cert1, key1)
+	if err != nil {
+		t.Fatalf("ParseIdentity(studio): %v", err)
+	}
+	if _, err := store.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "Clarks-Mac-Studio.local",
+		Address:     "100.101.168.60:41920",
+		Fingerprint: fp1,
+	}); err != nil {
+		t.Fatalf("AddPeer(studio): %v", err)
+	}
+
+	offsetRule := portmirror.Rule{Peer: "Clarks-Mac-Studio.local", StartPort: 1025, EndPort: 22900, LocalPort: 31025}
+	offsetID := offsetRule.ShortID()
+
+	// Single paired peer: add with --offset works without --from and prints the rule ID.
+	stdout, stderr, status := runCLIWithHome(t, "ports", "add", "1025-22900", "--offset", "30000")
+	if status != 0 || !strings.Contains(stdout, "31025-52900:1025-22900") || !strings.Contains(stdout, offsetID) || !strings.Contains(stdout, "Clarks-Mac-Studio.local") {
+		t.Fatalf("single-peer ports add failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// ports list displays the ID column and short rule ID, and JSON output includes rule.id.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "list")
+	if status != 0 || !strings.Contains(stdout, "ID") || !strings.Contains(stdout, offsetID) || !strings.Contains(stdout, "31025-52900:1025-22900") {
+		t.Fatalf("ports list missing rule ID: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "-o", "json", "ports", "list")
+	if status != 0 {
+		t.Fatalf("ports list -o json failed: status=%d stderr=%q", status, stderr)
+	}
+	var listResp struct {
+		Rules []portmirror.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &listResp); err != nil {
+		t.Fatalf("unmarshal ports list JSON: %v", err)
+	}
+	if len(listResp.Rules) != 1 || listResp.Rules[0].ID != offsetID {
+		t.Fatalf("list JSON rule ID = %+v, want %q", listResp.Rules, offsetID)
+	}
+
+	// Removing by short rule ID works without --from and names the removed rule + ID.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", offsetID)
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+offsetID+" (31025-52900:1025-22900)") {
+		t.Fatalf("remove by rule ID failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Re-add, then removing by unique ID prefix works without --from.
+	_, stderr, status = runCLIWithHome(t, "ports", "add", "1025-22900", "--offset", "30000")
+	if status != 0 {
+		t.Fatalf("re-add failed: status=%d stderr=%q", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", offsetID[:8])
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+offsetID+" (31025-52900:1025-22900)") {
+		t.Fatalf("remove by rule ID prefix failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Re-add, then removing by remote range or local range also works when unambiguous.
+	_, stderr, status = runCLIWithHome(t, "ports", "add", "1025-22900", "--offset", "30000")
+	if status != 0 {
+		t.Fatalf("re-add 2 failed: status=%d stderr=%q", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "1025-22900")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+offsetID+" (31025-52900:1025-22900)") {
+		t.Fatalf("remove by remote range failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+	_, stderr, status = runCLIWithHome(t, "ports", "add", "1025-22900", "--offset", "30000")
+	if status != 0 {
+		t.Fatalf("re-add 3 failed: status=%d stderr=%q", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "31025-52900")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+offsetID+" (31025-52900:1025-22900)") {
+		t.Fatalf("remove by local range failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Removing when no rules exist reports clearly without prompting or failing.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", offsetID)
+	if status != 0 || !strings.Contains(stdout, "No port mirror rules configured.") {
+		t.Fatalf("remove with no rules: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Re-add range and verify no-match message lists configured rules with IDs and exclude tip
+	// (including translating an offset local port back to its remote port).
+	_, stderr, status = runCLIWithHome(t, "ports", "add", "1025-22900", "--offset", "30000")
+	if status != 0 {
+		t.Fatalf("re-add 4 failed: status=%d stderr=%q", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "rule_deadbe")
+	if status != 0 || !strings.Contains(stdout, "Configured rules:") || !strings.Contains(stdout, offsetID) || !strings.Contains(stdout, "31025-52900:1025-22900") {
+		t.Fatalf("no-match unknown rule ID: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "5373")
+	if status != 0 || !strings.Contains(stdout, "Configured rules:") || !strings.Contains(stdout, offsetID) || !strings.Contains(stdout, "31025-52900:1025-22900") || !strings.Contains(stdout, "tunneler ports exclude 5373") {
+		t.Fatalf("no-match remote port inside range: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "35373")
+	if status != 0 || !strings.Contains(stdout, "Configured rules:") || !strings.Contains(stdout, offsetID) || !strings.Contains(stdout, "31025-52900:1025-22900") || !strings.Contains(stdout, "tunneler ports exclude 5373") {
+		t.Fatalf("no-match local port inside offset range: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Pair a second peer with no rules yet; remove still works cleanly without --from.
+	cert2, key2, err := authpeer.GenerateIdentity("linux-dev")
+	if err != nil {
+		t.Fatalf("GenerateIdentity(linux): %v", err)
+	}
+	_, fp2, err := authpeer.ParseIdentity(cert2, key2)
+	if err != nil {
+		t.Fatalf("ParseIdentity(linux): %v", err)
+	}
+	if _, err := store.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "linux-dev",
+		Address:     "100.101.168.61:41920",
+		Fingerprint: fp2,
+	}); err != nil {
+		t.Fatalf("AddPeer(linux): %v", err)
+	}
+
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "1025-22900")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local") {
+		t.Fatalf("remove with 2 paired peers but 1 peer with rules: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Both peers have rules: unique port or rule ID works without --from; ambiguous ports list matching rule IDs.
+	if _, stderr, status := runCLIWithHome(t, "ports", "add", "15432:5432", "25432:5432", "9222", "--from", "Clarks-Mac-Studio.local"); status != 0 {
+		t.Fatalf("add studio rules: status=%d stderr=%q", status, stderr)
+	}
+	if _, stderr, status := runCLIWithHome(t, "ports", "add", "9222", "8080", "--from", "linux-dev"); status != 0 {
+		t.Fatalf("add linux rules: status=%d stderr=%q", status, stderr)
+	}
+
+	studio9222 := portmirror.Rule{Peer: "Clarks-Mac-Studio.local", StartPort: 9222, EndPort: 9222}
+	linux9222 := portmirror.Rule{Peer: "linux-dev", StartPort: 9222, EndPort: 9222}
+	linux8080 := portmirror.Rule{Peer: "linux-dev", StartPort: 8080, EndPort: 8080}
+	remap15432 := portmirror.Rule{Peer: "Clarks-Mac-Studio.local", StartPort: 5432, EndPort: 5432, LocalPort: 15432}
+	remap25432 := portmirror.Rule{Peer: "Clarks-Mac-Studio.local", StartPort: 5432, EndPort: 5432, LocalPort: 25432}
+
+	// Only linux-dev has 8080 -> auto-selects linux-dev without --from.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "8080")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for linux-dev: "+linux8080.ShortID()+" (8080)") {
+		t.Fatalf("remove unique matching peer failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Both peers have 9222 -> non-interactive reports both rule IDs and suggests rule ID or --from.
+	_, stderr, status = runCLIWithHome(t, "ports", "remove", "9222")
+	if status != 2 || !strings.Contains(stderr, studio9222.ShortID()) || !strings.Contains(stderr, linux9222.ShortID()) || !strings.Contains(stderr, "--from <peer>") {
+		t.Fatalf("ambiguous cross-peer remove: status=%d stderr=%q", status, stderr)
+	}
+
+	// Removing linux-dev's 9222 by its short rule ID works without --from, leaving studio's 9222 intact.
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", linux9222.ShortID())
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for linux-dev: "+linux9222.ShortID()+" (9222)") {
+		t.Fatalf("remove cross-peer rule by ID failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Ambiguous remapped rules on the same peer (15432:5432 and 25432:5432) list both rule IDs on "5432",
+	// succeed unambiguously by local port or ID, then succeed on "5432" once only one remains.
+	_, stderr, status = runCLIWithHome(t, "ports", "remove", "5432")
+	if status != 2 || !strings.Contains(stderr, remap15432.ShortID()) || !strings.Contains(stderr, remap25432.ShortID()) || !strings.Contains(stderr, "15432:5432") || !strings.Contains(stderr, "25432:5432") {
+		t.Fatalf("ambiguous remapped remove: status=%d stderr=%q", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "15432")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+remap15432.ShortID()+" (15432:5432)") {
+		t.Fatalf("remove by local port 15432 failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "ports", "remove", "5432")
+	if status != 0 || !strings.Contains(stdout, "Removed 1 port rule for Clarks-Mac-Studio.local: "+remap25432.ShortID()+" (25432:5432)") {
+		t.Fatalf("remove remaining 25432:5432 by remote port 5432 failed: status=%d stdout=%q stderr=%q", status, stdout, stderr)
+	}
+
+	// Re-add a rule on linux-dev so both peers have rules -> --all without --from requires --from.
+	if _, stderr, status := runCLIWithHome(t, "ports", "add", "9222", "--from", "linux-dev"); status != 0 {
+		t.Fatalf("re-add linux 9222: status=%d stderr=%q", status, stderr)
+	}
+	_, stderr, status = runCLIWithHome(t, "ports", "remove", "--all")
+	if status != 2 || !strings.Contains(stderr, "--from <peer> is required") {
+		t.Fatalf("remove --all with 2 peers having rules: status=%d stderr=%q", status, stderr)
+	}
+
+	// Invalid port spec fails fast even when --from is omitted.
+	_, stderr, status = runCLIWithHome(t, "ports", "add", "not-a-port")
+	if status != 2 || !strings.Contains(stderr, "invalid port") {
+		t.Fatalf("invalid port spec should fail before peer check: status=%d stderr=%q", status, stderr)
+	}
+}
+
+func TestPromptRuleSelectionAndCancellation(t *testing.T) {
+	rules := []portmirror.Rule{
+		{Peer: "mac-studio", StartPort: 1025, EndPort: 22900, LocalPort: 31025},
+		{Peer: "mac-studio", StartPort: 5432, EndPort: 5432, LocalPort: 15432},
+		{Peer: "linux-dev", StartPort: 9222, EndPort: 9222},
+	}
+
+	// Select multiple rules by comma-separated indices; prompt displays rule IDs.
+	var buf bytes.Buffer
+	got, err := promptRuleSelection(context.Background(), "Select port rule(s) to remove:", rules, true, strings.NewReader("1, 3\n"), &buf)
+	if err != nil || len(got) != 2 || got[0].Key() != rules[0].Key() || got[1].Key() != rules[2].Key() {
+		t.Fatalf("promptRuleSelection(1, 3) = (%+v, %v)", got, err)
+	}
+	if !strings.Contains(buf.String(), rules[0].ShortID()) || !strings.Contains(buf.String(), "31025-52900:1025-22900") || !strings.Contains(buf.String(), "linux-dev") {
+		t.Fatalf("unexpected prompt output:\n%s", buf.String())
+	}
+
+	// Select by rule ID and unique rule ID prefix.
+	got, err = promptRuleSelection(context.Background(), "Pick:", rules, true, strings.NewReader(rules[0].ShortID()+", "+rules[2].ShortID()[:8]+"\n"), io.Discard)
+	if err != nil || len(got) != 2 || got[0].Key() != rules[0].Key() || got[1].Key() != rules[2].Key() {
+		t.Fatalf("promptRuleSelection(rule IDs) = (%+v, %v)", got, err)
+	}
+
+	// Select by display spec (including numeric single port).
+	got, err = promptRuleSelection(context.Background(), "Pick:", rules, false, strings.NewReader("15432:5432 9222\n"), io.Discard)
+	if err != nil || len(got) != 2 || got[0].Key() != rules[1].Key() || got[1].Key() != rules[2].Key() {
+		t.Fatalf("promptRuleSelection(display specs) = (%+v, %v)", got, err)
+	}
+
+	// Select "all".
+	got, err = promptRuleSelection(context.Background(), "Pick:", rules, false, strings.NewReader("all\n"), io.Discard)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("promptRuleSelection(all) = (%+v, %v)", got, err)
+	}
+
+	// Empty Enter or "n" cancels cleanly with nil selection and nil error.
+	for _, input := range []string{"\n", "n\n", ""} {
+		got, err = promptRuleSelection(context.Background(), "Pick:", rules[:1], false, strings.NewReader(input), io.Discard)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("promptRuleSelection(%q) = (%+v, %v), want nil, nil", input, got, err)
+		}
+	}
+
+	// Out-of-range selection returns error.
+	if _, err := promptRuleSelection(context.Background(), "Pick:", rules, false, strings.NewReader("9\n"), io.Discard); err == nil {
+		t.Fatal("expected error for out-of-range rule selection")
+	}
+
+	// Cancelled context unblocks promptPeerChoiceCtx and promptRuleSelection immediately without selecting a default.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := promptPeerChoiceCtx(ctx, []peerChoice{{name: "mac-studio"}}, pr, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("promptPeerChoiceCtx(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, err := promptRuleSelection(ctx, "Pick:", rules[:1], false, pr, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("promptRuleSelection(canceled) err = %v, want context.Canceled", err)
+	}
+
+	// Empty EOF (Ctrl+D) on single peer must NOT silently accept choice 1.
+	if _, err := promptPeerChoiceCtx(context.Background(), []peerChoice{{name: "mac-studio"}}, strings.NewReader(""), io.Discard); err == nil {
+		t.Fatal("expected error on EOF in promptPeerChoiceCtx")
 	}
 }

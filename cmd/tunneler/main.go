@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -36,6 +37,9 @@ func main() {
 		}
 	}
 	if err := rootCmd().ExecuteContext(ctx); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) && !outputJSON {
+			os.Exit(130)
+		}
 		os.Exit(fail(os.Stderr, err))
 	}
 }
