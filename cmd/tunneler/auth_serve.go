@@ -19,6 +19,7 @@ import (
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
 	"github.com/mtsaas/tunneler/internal/azurepeer"
+	"github.com/mtsaas/tunneler/internal/localdns"
 	"github.com/mtsaas/tunneler/internal/mcpgateway"
 	"github.com/mtsaas/tunneler/internal/portmirror"
 	"github.com/mtsaas/tunneler/internal/service"
@@ -65,6 +66,22 @@ func portsStatePath() (string, error) {
 	return filepath.Join(dir, "tunneler", "ports-state.json"), nil
 }
 
+func dnsConfigPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "dns.json"), nil
+}
+
+func dnsStatePath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "dns-state.json"), nil
+}
+
 type serveOptions struct {
 	listenAddr        string
 	allowNonTailscale bool
@@ -73,6 +90,7 @@ type serveOptions struct {
 	noMCP             bool
 	noPorts           bool
 	noAzure           bool
+	noDNS             bool
 	logFile           string
 	verbose           bool
 }
@@ -90,18 +108,18 @@ func newServeCmd(asAuthSubcommand bool) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Serve auth, Azure, MCP, and ports over Tailscale",
-		Long: `Serve short-lived ID tokens, Azure CLI access tokens, MCP servers, and localhost port mirroring to paired machines over your Tailnet.
+		Short: "Serve auth, Azure, MCP, ports, and DNS over Tailscale",
+		Long: `Serve short-lived ID tokens, Azure CLI access tokens, MCP servers, localhost port mirroring, and local peer split-DNS across paired machines over your Tailnet.
 
 Run "tunneler serve install" on each machine you want to link, then pair once
 with "tunneler serve pair" + "tunneler auth login --via". That single mutual
 pairing enables auth delegation, Azure CLI login sharing ("tunneler az"),
-MCP sharing ("tunneler mcp"), and localhost TCP port mirroring ("tunneler ports")
-across both machines.
+MCP sharing ("tunneler mcp"), localhost TCP port mirroring ("tunneler ports"),
+and peer wildcard split-DNS ("tunneler dns") across both machines.
 
 On machines that use a peer-delegated login ("tunneler auth login --via"),
 ID token and Azure CLI token serving are automatically disabled while port
-mirroring and MCP remain active.
+mirroring, MCP, and local DNS remain active.
 
 By default this server listens only on this machine's Tailscale IP and requires
 mutual TLS with pinned Ed25519 keys. First-time peers are approved either
@@ -132,6 +150,7 @@ $ tunneler serve revoke mac-studio`,
 	cmd.Flags().BoolVar(&opts.noMCP, "no-mcp", false, "disable MCP server gateway")
 	cmd.Flags().BoolVar(&opts.noPorts, "no-ports", false, "disable localhost port mirroring")
 	cmd.Flags().BoolVar(&opts.noAzure, "no-azure", false, "disable Azure CLI access token serving")
+	cmd.Flags().BoolVar(&opts.noDNS, "no-dns", false, "disable local split-DNS responder")
 	cmd.Flags().StringVar(&opts.logFile, "log-file", "", "append server output and logs to this file")
 
 	cmd.AddCommand(
@@ -174,8 +193,8 @@ func adoptLegacyPeerState(ctx context.Context, store *authpeer.Store, c *client)
 }
 
 func runServe(ctx context.Context, opts serveOptions) (retErr error) {
-	if opts.noAuth && opts.noMCP && opts.noPorts && opts.noAzure {
-		return usageError{errors.New("--no-auth, --no-mcp, --no-ports, and --no-azure cannot all be used together")}
+	if opts.noAuth && opts.noMCP && opts.noPorts && opts.noAzure && opts.noDNS {
+		return usageError{errors.New("--no-auth, --no-mcp, --no-ports, --no-azure, and --no-dns cannot all be used together")}
 	}
 	if opts.logFile != "" {
 		if err := os.MkdirAll(filepath.Dir(opts.logFile), 0o755); err != nil {
@@ -319,6 +338,28 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		defer pmSrv.Close()
 	}
 
+	var dnsCfgStore *localdns.ConfigStore
+	var dnsMgr *localdns.Manager
+	var dnsMgrDone chan struct{}
+	if !opts.noDNS {
+		dCfgPath, err := dnsConfigPath()
+		if err != nil {
+			return err
+		}
+		dStatePath, err := dnsStatePath()
+		if err != nil {
+			return err
+		}
+		dnsCfgStore = localdns.NewConfigStore(dCfgPath)
+		dnsMgr = &localdns.Manager{
+			ConfigStore:  dnsCfgStore,
+			AuthStore:    store,
+			StatePath:    dStatePath,
+			Log:          log,
+			SelfHostname: addrInfo.DisplayHost,
+		}
+	}
+
 	var approve func(context.Context, authpeer.ApprovalRequest) (bool, error)
 	if !opts.noInteractive && interactive() {
 		approve = interactiveApprover()
@@ -400,6 +441,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	if azSrv != nil {
 		azSrv.Hostname = addrInfo.DisplayHost
 	}
+	if dnsMgr != nil {
+		dnsMgr.SelfHostname = addrInfo.DisplayHost
+	}
 
 	if pmMgr != nil {
 		pmMgrDone = make(chan struct{})
@@ -408,6 +452,20 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 			_ = pmMgr.Run(ctx)
 		}()
 		defer func() { <-pmMgrDone }()
+	}
+
+	if dnsMgr != nil {
+		dnsMgrDone = make(chan struct{})
+		go func() {
+			defer close(dnsMgrDone)
+			_ = dnsMgr.Run(ctx)
+		}()
+		defer func() { <-dnsMgrDone }()
+		select {
+		case <-dnsMgr.Ready():
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+		}
 	}
 
 	httpSrv := &http.Server{
@@ -455,6 +513,25 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		}
 	}
 
+	dnsRuleCount := 0
+	dnsDomain := ""
+	dnsListen := ""
+	dnsSummary := "disabled (--no-dns)"
+	if dnsMgr != nil && dnsCfgStore != nil {
+		dCfg, _ := dnsCfgStore.Load(ctx)
+		dnsRuleCount = len(dCfg.Rules)
+		snap := dnsMgr.Snapshot()
+		dnsDomain = dCfg.EffectiveDomain()
+		dnsListen = dCfg.EffectiveListen()
+		if snap.Domain != "" {
+			dnsDomain = snap.Domain
+		}
+		if snap.Listen != "" {
+			dnsListen = snap.Listen
+		}
+		dnsSummary, _ = formatServeDNSSummary(ctx, dCfg, snap, snap.Running || snap.Error != "")
+	}
+
 	mode := "pairing-code only"
 	if approve != nil {
 		mode = "interactive approval or pairing code"
@@ -488,6 +565,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	if !opts.noPorts {
 		enabledServices = append(enabledServices, "ports")
 	}
+	if !opts.noDNS {
+		enabledServices = append(enabledServices, "DNS")
+	}
 	heading := "Serving " + strings.Join(enabledServices, ", ")
 
 	var details strings.Builder
@@ -506,6 +586,9 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 	}
 	if !opts.noPorts {
 		fmt.Fprintf(&details, "  Port mirror:  %s\n", portsSummary)
+	}
+	if !opts.noDNS {
+		fmt.Fprintf(&details, "  Local DNS:    %s\n", printable(dnsSummary))
 	}
 	fmt.Fprintf(&details, "  Fingerprint:  %s\n", authpeer.ShortFingerprint(fp))
 	fmt.Fprintf(&details, "  Pairing:      %s\n\n", mode)
@@ -527,6 +610,10 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		"azure_enabled":      !opts.noAzure,
 		"mcp_enabled":        !opts.noMCP,
 		"ports_enabled":      !opts.noPorts,
+		"dns_enabled":        !opts.noDNS,
+		"dns_domain":         dnsDomain,
+		"dns_listen":         dnsListen,
+		"dns_rules":          dnsRuleCount,
 		"port_rules":         portRuleCount,
 		"server_fingerprint": fp,
 		"pairing_mode":       mode,
@@ -862,6 +949,7 @@ func serveInstallCmd() *cobra.Command {
 	var noMCP bool
 	var noPorts bool
 	var noAzure bool
+	var noDNS bool
 	var binaryPath string
 
 	cmd := &cobra.Command{
@@ -884,8 +972,8 @@ $ tunneler serve install --no-auth
 $ tunneler serve install --listen 100.64.0.10:41920`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if noAuth && noMCP && noPorts && noAzure {
-				return usageError{errors.New("--no-auth, --no-mcp, --no-ports, and --no-azure cannot all be used together")}
+			if noAuth && noMCP && noPorts && noAzure && noDNS {
+				return usageError{errors.New("--no-auth, --no-mcp, --no-ports, --no-azure, and --no-dns cannot all be used together")}
 			}
 			if listenAddr != "" {
 				var err error
@@ -922,6 +1010,9 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 			if noAzure {
 				args = append(args, "--no-azure")
 			}
+			if noDNS {
+				args = append(args, "--no-dns")
+			}
 
 			env := captureServiceEnv()
 			st, err := service.Install(cmd.Context(), service.Spec{
@@ -945,6 +1036,7 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 				"azure":  !noAzure,
 				"mcp":    !noMCP,
 				"ports":  !noPorts,
+				"dns":    !noDNS,
 			}, fmt.Sprintf(
 				"Installed and started tunneler background service (%s)\n"+
 					"  Status:   %s\n"+
@@ -965,6 +1057,7 @@ $ tunneler serve install --listen 100.64.0.10:41920`,
 	cmd.Flags().BoolVar(&noMCP, "no-mcp", false, "disable MCP server gateway")
 	cmd.Flags().BoolVar(&noPorts, "no-ports", false, "disable localhost port mirroring")
 	cmd.Flags().BoolVar(&noAzure, "no-azure", false, "disable Azure CLI access token serving")
+	cmd.Flags().BoolVar(&noDNS, "no-dns", false, "disable local split-DNS responder")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "path to the tunneler binary to run (default: current executable)")
 	return cmd
 }
@@ -1039,6 +1132,25 @@ func serveStatusCmd() *cobra.Command {
 				}
 			}
 
+			var dnsCfg localdns.Config
+			if dCfgPath, err := dnsConfigPath(); err == nil {
+				if loaded, err := localdns.NewConfigStore(dCfgPath).Load(cmd.Context()); err == nil {
+					dnsCfg = loaded
+				}
+			}
+			dnsRT, dnsDaemonAlive := readLiveDNSState()
+			dnsSummary, dnsSys := formatServeDNSSummary(cmd.Context(), dnsCfg, dnsRT, dnsDaemonAlive)
+			dnsDomain := dnsCfg.EffectiveDomain()
+			dnsListen := dnsCfg.EffectiveListen()
+			if dnsDaemonAlive {
+				if dnsRT.Domain != "" {
+					dnsDomain = dnsRT.Domain
+				}
+				if dnsRT.Listen != "" {
+					dnsListen = dnsRT.Listen
+				}
+			}
+
 			localVersion := version.String()
 			stateLine := st.State
 			if st.Running && st.PID > 0 {
@@ -1062,7 +1174,8 @@ func serveStatusCmd() *cobra.Command {
 			}
 			fmt.Fprintf(&b, "  Paired peers:  %s\n", peersSummary)
 			fmt.Fprintf(&b, "  MCP servers:   %d\n", mcpCount)
-			fmt.Fprintf(&b, "  Port mirrors:  %d active (%d rule(s))", activeMirrorCount, portRuleCount)
+			fmt.Fprintf(&b, "  Port mirrors:  %d active (%d rule(s))\n", activeMirrorCount, portRuleCount)
+			fmt.Fprintf(&b, "  Local DNS:     %s", printable(dnsSummary))
 
 			if len(peerEntries) > 0 {
 				b.WriteString("\n\nPEERS\n")
@@ -1091,6 +1204,15 @@ func serveStatusCmd() *cobra.Command {
 				"mcp_servers":     mcpCount,
 				"port_rules":      portRuleCount,
 				"port_mirrors":    activeMirrorCount,
+				"dns": map[string]any{
+					"running":       dnsDaemonAlive && dnsRT.Running,
+					"domain":        dnsDomain,
+					"listen":        dnsListen,
+					"rules":         len(dnsCfg.Rules),
+					"error":         dnsRT.Error,
+					"os_configured": dnsSys.Configured,
+					"system":        dnsSys,
+				},
 			}, b.String())
 			return nil
 		},

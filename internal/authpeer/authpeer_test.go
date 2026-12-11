@@ -867,3 +867,41 @@ func TestFetchInfoAndClientVersion(t *testing.T) {
 		t.Fatalf("expected InfoUnsupported=true for 404 older peer, got %+v", oldInfo)
 	}
 }
+
+func TestParseTailscaleNetworkStatusJSON(t *testing.T) {
+	raw := []byte(`{
+		"MagicDNSSuffix": "tail1234.ts.net",
+		"CurrentTailnet": {"MagicDNSSuffix": "tail1234.ts.net", "MagicDNSEnabled": true},
+		"Self": {
+			"HostName": "macbook-pro",
+			"DNSName": "macbook-pro.tail1234.ts.net.",
+			"TailscaleIPs": ["fd7a:115c:a1e0::4", "100.84.12.4"]
+		},
+		"Peer": {
+			"nodekey:aaa": {
+				"HostName": "mac-studio",
+				"DNSName": "mac-studio.tail1234.ts.net.",
+				"TailscaleIPs": ["100.84.12.9", "fd7a:115c:a1e0::9", "192.168.1.50"]
+			}
+		}
+	}`)
+
+	st := parseTailscaleNetworkStatusJSON(raw)
+	if st == nil || st.Self == nil {
+		t.Fatalf("expected non-nil network status and Self, got %+v", st)
+	}
+	if st.Self.ShortName != "macbook-pro" || len(st.Self.IPs) != 2 || st.Self.IPs[0].String() != "100.84.12.4" {
+		t.Fatalf("unexpected Self: %+v", st.Self)
+	}
+	if len(st.Peers) != 1 {
+		t.Fatalf("expected 1 peer, got %d", len(st.Peers))
+	}
+	p := st.Peers[0]
+	if p.ShortName != "mac-studio" || p.HostName != "mac-studio" || p.DNSName != "mac-studio.tail1234.ts.net" {
+		t.Fatalf("unexpected peer metadata: %+v", p)
+	}
+	// Non-Tailscale IP (192.168.1.50) should be filtered out, IPv4 ordered before IPv6.
+	if len(p.IPs) != 2 || p.IPs[0].String() != "100.84.12.9" || p.IPs[1].String() != "fd7a:115c:a1e0::9" {
+		t.Fatalf("unexpected peer IPs: %+v", p.IPs)
+	}
+}
