@@ -1,0 +1,175 @@
+package httpsroute
+
+import (
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+type routeEntry struct {
+	route Route
+	host  string
+	proxy *httputil.ReverseProxy
+}
+
+type routeSnapshot struct {
+	byHost    map[string]*routeEntry
+	peersOnly bool
+	allowIPs  map[netip.Addr]struct{}
+}
+
+// Proxy is a hot-reloadable stdlib HTTPS reverse proxy handler backed by an
+// atomic route table.
+type Proxy struct {
+	Log  *slog.Logger
+	snap atomic.Pointer[routeSnapshot]
+}
+
+// NewProxy returns an empty Proxy ready for UpdateRoutes calls.
+func NewProxy(log *slog.Logger) *Proxy {
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	p := &Proxy{Log: log}
+	p.snap.Store(&routeSnapshot{byHost: map[string]*routeEntry{}})
+	return p
+}
+
+// UpdateRoutes atomically swaps the active reverse proxy route table.
+func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly bool, allowedIPs []netip.Addr) {
+	table := make(map[string]*routeEntry, len(routes))
+	for _, r := range routes {
+		host := r.FullHost(peerLabel, domain)
+		if host == "" {
+			continue
+		}
+		targetURL, err := url.Parse(r.Target)
+		if err != nil || targetURL.Host == "" {
+			continue
+		}
+		rp := buildReverseProxy(r, targetURL, p.Log)
+		table[strings.ToLower(host)] = &routeEntry{
+			route: r,
+			host:  host,
+			proxy: rp,
+		}
+	}
+	allow := make(map[netip.Addr]struct{}, len(allowedIPs))
+	for _, ip := range allowedIPs {
+		if ip.IsValid() {
+			allow[ip.Unmap()] = struct{}{}
+		}
+	}
+	p.snap.Store(&routeSnapshot{
+		byHost:    table,
+		peersOnly: peersOnly,
+		allowIPs:  allow,
+	})
+}
+
+// ServeHTTP dispatches incoming HTTPS requests by Host header to the matching
+// reverse proxy route.
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	snap := p.snap.Load()
+	if snap == nil {
+		http.Error(w, "tunneler: HTTPS proxy not initialized", http.StatusServiceUnavailable)
+		return
+	}
+
+	if snap.peersOnly && !isAllowedRemote(r.RemoteAddr, snap.allowIPs) {
+		http.Error(w, "tunneler: access restricted to paired peers", http.StatusForbidden)
+		return
+	}
+
+	host := normalizeRequestHost(r.Host)
+	entry, ok := snap.byHost[host]
+	if !ok {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, "tunneler: no HTTPS route configured for %q\nRun \"tunneler route list\" to inspect active routes.\n", host)
+		return
+	}
+	entry.proxy.ServeHTTP(w, r)
+}
+
+// TLSConfig builds a tls.Config serving HTTP/2 and HTTP/1.1 with on-the-fly
+// certificates from ca.
+func TLSConfig(ca *LocalCA) *tls.Config {
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2", "http/1.1"},
+		GetCertificate: ca.GetCertificate,
+	}
+}
+
+func buildReverseProxy(route Route, targetURL *url.URL, log *slog.Logger) *httputil.ReverseProxy {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Keep upstream connections on HTTP/1.1 so WebSocket upgrades ("Upgrade: websocket")
+	// work seamlessly while client-facing connections still negotiate HTTP/2 + HTTP/1.1.
+	tr.ForceAttemptHTTP2 = false
+	tr.ResponseHeaderTimeout = 0
+	tr.IdleConnTimeout = 90 * time.Second
+	if strings.EqualFold(targetURL.Scheme, "https") && (route.InsecureUpstream || IsLoopbackHost(targetURL.Hostname())) {
+		tr.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // loopback or explicitly configured dev upstream
+		}
+	}
+
+	preserveHost := route.ShouldPreserveHost()
+	rp := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1, // immediately flush SSE / streaming responses
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+			pr.SetXForwarded()
+			if preserveHost {
+				pr.Out.Host = pr.In.Host
+			}
+		},
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			if log != nil {
+				log.Debug("HTTPS route upstream error", "host", req.Host, "target", route.Target, "error", err)
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprintf(w, "tunneler: upstream %s is unreachable (%v)\n", route.Target, err)
+		},
+	}
+	return rp
+}
+
+func normalizeRequestHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	return strings.TrimSuffix(strings.ToLower(s), ".")
+}
+
+func isAllowedRemote(remoteAddr string, allow map[netip.Addr]struct{}) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	_, ok := allow[ip]
+	return ok
+}

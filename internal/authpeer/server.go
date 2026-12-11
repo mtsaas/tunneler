@@ -73,6 +73,10 @@ type Server struct {
 	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
 	AzureHandler http.Handler
 
+	// RoutesHandler, if non-nil, handles all requests under /v1/routes/ after the
+	// caller has been authenticated as a paired TrustedPeer via mutual TLS.
+	RoutesHandler http.Handler
+
 	// DisableAuth, if true, disables ID token issuance on /v1/token and allows
 	// pairing without a configured coordinator (for MCP-only / port-mirror serving).
 	DisableAuth bool
@@ -140,6 +144,9 @@ func (s *Server) Handler() http.Handler {
 	if s.AzureHandler != nil {
 		mux.Handle("/v1/azure/", s.RequirePeer(s.AzureHandler))
 	}
+	if s.RoutesHandler != nil {
+		mux.Handle("/v1/routes/", s.RequirePeer(s.RoutesHandler))
+	}
 	return mux
 }
 
@@ -149,14 +156,15 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 		v = version.String()
 	}
 	writeJSON(w, http.StatusOK, PeerInfoResponse{
-		Hostname:     s.hostLabel(),
-		Version:      v,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		AuthEnabled:  !s.DisableAuth,
-		MCPEnabled:   s.MCPHandler != nil,
-		PortsEnabled: s.PortsHandler != nil,
-		AzureEnabled: s.AzureHandler != nil,
+		Hostname:      s.hostLabel(),
+		Version:       v,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		AuthEnabled:   !s.DisableAuth,
+		MCPEnabled:    s.MCPHandler != nil,
+		PortsEnabled:  s.PortsHandler != nil,
+		AzureEnabled:  s.AzureHandler != nil,
+		RoutesEnabled: s.RoutesHandler != nil,
 	})
 }
 

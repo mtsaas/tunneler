@@ -1,0 +1,72 @@
+//go:build darwin
+
+package httpsroute
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDarwinForwarderPlistAndManagedSafety(t *testing.T) {
+	plist := RenderDarwinForwarderPlist("/usr/local/bin/tunneler", "127.0.0.1:15443", 443)
+	for _, want := range []string{
+		ManagedMarker,
+		DarwinForwarderLabel,
+		"/usr/local/bin/tunneler",
+		"<string>route</string>",
+		"<string>forward</string>",
+		"<string>127.0.0.1:15443</string>",
+		"<string>443</string>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("rendered plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	origPath := macOSForwarderPlistPath
+	testPlist := filepath.Join(t.TempDir(), DarwinForwarderLabel+".plist")
+	macOSForwarderPlistPath = testPlist
+	t.Cleanup(func() { macOSForwarderPlistPath = origPath })
+
+	ctx := context.Background()
+
+	// Before install: not installed.
+	active, installed, _ := InspectForwarderActive(ctx)
+	if active || installed {
+		t.Fatalf("expected not installed, got active=%v installed=%v", active, installed)
+	}
+
+	// Writing an unmanaged plist must cause Install and Uninstall to refuse.
+	if err := os.WriteFile(testPlist, []byte("<plist>custom user file</plist>"), 0o644); err != nil {
+		t.Fatalf("write unmanaged plist: %v", err)
+	}
+	if _, err := InstallSystemHTTPS(ctx, nil, "/usr/local/bin/tunneler", DefaultFallbackListenAddr, "", true, false); err == nil {
+		t.Fatalf("InstallSystemHTTPS should refuse to overwrite unmanaged plist")
+	}
+	if _, _, err := UninstallSystemHTTPS(ctx, nil, false); err == nil {
+		t.Fatalf("UninstallSystemHTTPS should refuse to delete unmanaged plist")
+	}
+
+	// Clean up unmanaged file, install managed plist, verify Inspect + Uninstall.
+	if err := os.Remove(testPlist); err != nil {
+		t.Fatalf("remove unmanaged plist: %v", err)
+	}
+	st, err := InstallSystemHTTPS(ctx, nil, "/usr/local/bin/tunneler", DefaultFallbackListenAddr, "", true, false)
+	if err != nil {
+		t.Fatalf("InstallSystemHTTPS(testPlist): %v", err)
+	}
+	if !st.Port443Ready {
+		t.Fatalf("expected Port443Ready=true after installing managed plist, got %+v", st)
+	}
+
+	_, removedFwd, err := UninstallSystemHTTPS(ctx, nil, false)
+	if err != nil || !removedFwd {
+		t.Fatalf("UninstallSystemHTTPS: removedFwd=%v err=%v", removedFwd, err)
+	}
+	if _, err := os.Stat(testPlist); !os.IsNotExist(err) {
+		t.Fatalf("expected plist to be deleted, stat err=%v", err)
+	}
+}

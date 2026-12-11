@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
+	"github.com/mtsaas/tunneler/internal/httpsroute"
 	"github.com/mtsaas/tunneler/internal/localdns"
 )
 
@@ -61,21 +62,30 @@ func dnsSetupCmd() *cobra.Command {
 	var portFlag int
 	var listenFlag string
 	var printOnly bool
+	var noHTTPS bool
 
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "Configure OS split-DNS for paired peer hostnames",
-		Long: `Configure your operating system's split-DNS resolver (one-time) so queries for
-*.tunneler (or a custom --domain) route to tunneler's unprivileged local DNS
-responder while all other DNS traffic stays untouched.
+		Short: "Configure OS split-DNS and HTTPS trust locally",
+		Long: `Configure your operating system's split-DNS resolver and HTTPS trust (one-time)
+so queries for *.tunneler (or a custom --domain) route to tunneler's local DNS
+responder and https://<name>.<peer>.tunneler URLs work without browser warnings
+or port numbers.
 
+Split-DNS:
   * macOS:   writes /etc/resolver/<domain> pointing to 127.0.0.1:<port>
   * Linux:   configures loopback-scoped systemd-resolved (~<domain>)
   * Windows: adds a managed NRPT rule for .<domain> -> 127.53.0.1:53
 
+HTTPS routes (skipped with --no-https):
+  * Trusts this machine's and connected peers' .<domain>-constrained CAs
+  * Enables standard port 443 (macOS LaunchDaemon forwarder, Linux sysctl,
+    Windows direct Winsock bind)
+
 Use --print to inspect the config and manual commands without modifying system
 files or invoking sudo.`,
 		Example: `$ tunneler dns setup
+$ tunneler dns setup --no-https
 $ tunneler dns setup --domain dev.internal
 $ tunneler dns setup --port 15354
 $ tunneler dns setup --print`,
@@ -125,7 +135,17 @@ $ tunneler dns setup --print`,
 
 			plan := localdns.PlanSystemInstall(targetDomain, targetListen)
 			if printOnly {
-				return reportDNSPlan("dns_setup_plan", targetDomain, targetListen, plan)
+				var httpsPlan *routeSetupOutcome
+				if !noHTTPS {
+					if prep, prepErr := prepareRouteSetup(ctx, routeSetupOpts{
+						printOnly:      true,
+						noPeers:        true,
+						domainOverride: targetDomain,
+					}); prepErr == nil {
+						httpsPlan = prep
+					}
+				}
+				return reportDNSPlan("dns_setup_plan", targetDomain, targetListen, plan, httpsPlan)
 			}
 			if plan.UnsupportedMsg != "" {
 				return errors.New(plan.UnsupportedMsg)
@@ -161,6 +181,28 @@ $ tunneler dns setup --print`,
 			sysStatus, err := localdns.InstallSystemResolver(ctx, targetDomain, targetListen, interactive())
 			if err != nil {
 				return err
+			}
+
+			var httpsOut *routeSetupOutcome
+			var httpsWarning string
+			if !noHTTPS {
+				if prep, prepErr := prepareRouteSetup(ctx, routeSetupOpts{domainOverride: targetDomain}); prepErr != nil {
+					httpsWarning = prepErr.Error()
+				} else if prep.Plan.UnsupportedMsg != "" {
+					httpsWarning = prep.Plan.UnsupportedMsg
+				} else {
+					binPath, binErr := resolveServiceBinary("")
+					setupPort443 := binErr == nil
+					if st, hErr := httpsroute.InstallSystemHTTPS(ctx, prep.Certs, binPath, httpsroute.DefaultFallbackListenAddr, prep.BundlePath, setupPort443, interactive()); hErr != nil {
+						httpsWarning = hErr.Error()
+					} else {
+						prep.Status = st
+						httpsOut = prep
+						if !setupPort443 && binErr != nil {
+							httpsWarning = fmt.Sprintf("CA trusted, but skipped port-443 forwarder (%v); run \"tunneler route setup\" with an installed binary", binErr)
+						}
+					}
+				}
 			}
 
 			// Refresh peer zones for output and optional live verification.
@@ -207,6 +249,16 @@ $ tunneler dns setup --print`,
 			} else if verifiedHost != "" && verifyErr != "" {
 				fmt.Fprintf(&b, "  Verified:     failed (%s)\n", printable(verifyErr))
 			}
+			if httpsOut != nil {
+				fmt.Fprintf(&b, "  HTTPS CA:     %d/%d trusted (bundle: %s)\n",
+					countTrustedCerts(httpsOut.Status.Certs), len(httpsOut.Status.Certs), printable(httpsOut.BundlePath))
+				if httpsOut.Status.Port443Ready {
+					fmt.Fprintf(&b, "  HTTPS :443:   ready (%s)\n", printable(httpsOut.Status.Port443Detail))
+				}
+			}
+			if httpsWarning != "" {
+				fmt.Fprintf(&b, "  HTTPS note:   %s\n", printable(httpsWarning))
+			}
 
 			if prevDomain != targetDomain {
 				prevSys := localdns.InspectSystemResolver(ctx, prevDomain, targetListen)
@@ -231,7 +283,7 @@ $ tunneler dns setup --print`,
 				b.WriteString("\nStart the local responder with \"tunneler serve install\" (or \"tunneler serve\").")
 			}
 
-			result(map[string]any{
+			payload := map[string]any{
 				"event":          "dns_configured",
 				"domain":         targetDomain,
 				"listen":         targetListen,
@@ -241,7 +293,14 @@ $ tunneler dns setup --print`,
 				"verified_host":  verifiedHost,
 				"verified_ips":   verifiedIPs,
 				"peer_zones":     zones,
-			}, strings.TrimRight(b.String(), "\n"))
+			}
+			if httpsOut != nil {
+				payload["https"] = httpsOut.Status
+			}
+			if httpsWarning != "" {
+				payload["https_warning"] = httpsWarning
+			}
+			result(payload, strings.TrimRight(b.String(), "\n"))
 			return nil
 		},
 	}
@@ -250,6 +309,7 @@ $ tunneler dns setup --print`,
 	cmd.Flags().IntVar(&portFlag, "port", 0, fmt.Sprintf("loopback UDP/TCP port for the local DNS responder (default: %d on macOS/Linux)", localdns.DefaultUnixPort))
 	cmd.Flags().StringVar(&listenFlag, "listen", "", fmt.Sprintf("loopback host:port for the local DNS responder (default: %s)", localdns.DefaultListenAddr()))
 	cmd.Flags().BoolVar(&printOnly, "print", false, "print the OS resolver config and manual commands without modifying system files")
+	cmd.Flags().BoolVar(&noHTTPS, "no-https", false, "configure split-DNS only without HTTPS CA trust or port 443 hooks")
 	return cmd
 }
 
@@ -287,7 +347,7 @@ $ tunneler dns uninstall --print`,
 
 			plan := localdns.PlanSystemUninstall(domain)
 			if printOnly {
-				return reportDNSPlan("dns_uninstall_plan", domain, cfg.EffectiveListen(), plan)
+				return reportDNSPlan("dns_uninstall_plan", domain, cfg.EffectiveListen(), plan, nil)
 			}
 
 			removed, err := localdns.UninstallSystemResolver(ctx, domain, interactive())
@@ -1041,7 +1101,7 @@ $ tunneler dns resolve mac-studio.tunneler`,
 	}
 }
 
-func reportDNSPlan(event, domain, listen string, plan localdns.SystemAction) error {
+func reportDNSPlan(event, domain, listen string, plan localdns.SystemAction, httpsPlan *routeSetupOutcome) error {
 	var b strings.Builder
 	if plan.UnsupportedMsg != "" {
 		b.WriteString(plan.UnsupportedMsg)
@@ -1063,12 +1123,31 @@ func reportDNSPlan(event, domain, listen string, plan localdns.SystemAction) err
 			}
 		}
 	}
-	result(map[string]any{
+	payload := map[string]any{
 		"event":  event,
 		"domain": domain,
 		"listen": listen,
 		"plan":   plan,
-	}, strings.TrimRight(b.String(), "\n"))
+	}
+	if httpsPlan != nil {
+		fmt.Fprintf(&b, "\nOS HTTPS setup plan (%s) for *.%s\n", httpsPlan.Plan.Platform, printable(httpsPlan.Domain))
+		if httpsPlan.LocalCA != nil {
+			fmt.Fprintf(&b, "  Local CA:  %s (SHA-256: %s)\n", printable(httpsPlan.LocalCA.RootCertPath()), httpsPlan.LocalCA.ShortFingerprint())
+		}
+		if len(httpsPlan.Plan.Commands) > 0 {
+			b.WriteString("\nHTTPS Commands:\n")
+			for _, c := range httpsPlan.Plan.Commands {
+				fmt.Fprintf(&b, "  %s\n", c)
+			}
+		}
+		payload["https"] = map[string]any{
+			"domain":    httpsPlan.Domain,
+			"ca_bundle": httpsPlan.BundlePath,
+			"certs":     httpsPlan.Certs,
+			"plan":      httpsPlan.Plan,
+		}
+	}
+	result(payload, strings.TrimRight(b.String(), "\n"))
 	return nil
 }
 
