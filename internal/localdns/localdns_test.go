@@ -781,4 +781,3 @@ func TestServerLoopbackZonesSubdomainRouting(t *testing.T) {
 		t.Fatalf("after clear IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
 	}
 }
-
