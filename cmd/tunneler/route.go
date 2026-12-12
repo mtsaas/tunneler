@@ -563,6 +563,7 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 func routeSetupCmd() *cobra.Command {
 	var printOnly bool
 	var noPort443 bool
+	var noTrust bool
 	var noPeers bool
 	var binaryFlag string
 
@@ -582,12 +583,14 @@ func routeSetupCmd() *cobra.Command {
 Use --print to inspect files and commands without modifying system files.`,
 		Example: `$ tunneler route setup
 $ tunneler route setup --print
-$ tunneler route setup --no-port-443`,
+$ tunneler route setup --no-port-443
+$ tunneler route setup --no-trust`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runRouteSetup(cmd.Context(), routeSetupOpts{
 				printOnly:  printOnly,
 				noPort443:  noPort443,
+				noTrust:    noTrust,
 				noPeers:    noPeers,
 				binaryFlag: binaryFlag,
 			})
@@ -596,6 +599,7 @@ $ tunneler route setup --no-port-443`,
 
 	cmd.Flags().BoolVar(&printOnly, "print", false, "print trust/port-443 commands without modifying system files")
 	cmd.Flags().BoolVar(&noPort443, "no-port-443", false, "trust CA certificates only without installing port 443 hooks")
+	cmd.Flags().BoolVar(&noTrust, "no-trust", false, "install port 443 hooks only without modifying the OS CA trust store")
 	cmd.Flags().BoolVar(&noPeers, "no-peers", false, "skip fetching paired peer CA certificates")
 	cmd.Flags().StringVar(&binaryFlag, "binary", "", "path to tunneler executable for macOS port-443 forwarder")
 	return cmd
@@ -604,6 +608,7 @@ $ tunneler route setup --no-port-443`,
 type routeSetupOpts struct {
 	printOnly      bool
 	noPort443      bool
+	noTrust        bool
 	noPeers        bool
 	binaryFlag     string
 	domainOverride string
@@ -673,7 +678,11 @@ func prepareRouteSetup(ctx context.Context, opts routeSetupOpts) (*routeSetupOut
 		}
 	}
 
-	plan := httpsroute.PlanSystemHTTPSInstall(certs, binPath, httpsroute.DefaultFallbackListenAddr, !opts.noPort443)
+	planCerts := certs
+	if opts.noTrust {
+		planCerts = nil
+	}
+	plan := httpsroute.PlanSystemHTTPSInstall(planCerts, binPath, httpsroute.DefaultFallbackListenAddr, !opts.noPort443)
 	return &routeSetupOutcome{
 		Domain:       domain,
 		LocalCA:      ca,
@@ -725,9 +734,19 @@ func runRouteSetup(ctx context.Context, opts routeSetupOpts) error {
 			return err
 		}
 	}
-	st, err := httpsroute.InstallSystemHTTPS(ctx, out.Certs, binPath, httpsroute.DefaultFallbackListenAddr, out.BundlePath, !opts.noPort443, interactive())
+	certsToTrust := out.Certs
+	if opts.noTrust {
+		certsToTrust = nil
+	}
+	st, err := httpsroute.InstallSystemHTTPS(ctx, certsToTrust, binPath, httpsroute.DefaultFallbackListenAddr, out.BundlePath, !opts.noPort443, interactive())
 	if err != nil {
 		return err
+	}
+	if opts.noTrust {
+		// Re-inspect with full cert list so reported trust count stays accurate.
+		inspected := httpsroute.InspectSystemHTTPS(ctx, out.Certs, out.BundlePath)
+		st.Certs = inspected.Certs
+		st.LocalCATrusted = inspected.LocalCATrusted
 	}
 	out.Status = st
 
@@ -743,6 +762,9 @@ func runRouteSetup(ctx context.Context, opts routeSetupOpts) error {
 	}
 	if len(out.SyncedPeers) > 0 {
 		fmt.Fprintf(&b, "  Peer CAs:    synced from %s\n", printable(strings.Join(out.SyncedPeers, ", ")))
+	}
+	if st.TrustWarning != "" {
+		fmt.Fprintf(&b, "  Note:        %s\n", printable(st.TrustWarning))
 	}
 	for _, w := range out.PeerWarnings {
 		fmt.Fprintf(&b, "  Warning:     %s\n", printable(w))

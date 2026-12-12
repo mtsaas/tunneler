@@ -255,6 +255,9 @@ $ tunneler dns setup --print`,
 				if httpsOut.Status.Port443Ready {
 					fmt.Fprintf(&b, "  HTTPS :443:   ready (%s)\n", printable(httpsOut.Status.Port443Detail))
 				}
+				if httpsOut.Status.TrustWarning != "" {
+					fmt.Fprintf(&b, "  HTTPS note:   %s\n", printable(httpsOut.Status.TrustWarning))
+				}
 			}
 			if httpsWarning != "" {
 				fmt.Fprintf(&b, "  HTTPS note:   %s\n", printable(httpsWarning))

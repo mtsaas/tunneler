@@ -14,8 +14,15 @@ import (
 
 const macOSSystemKeychain = "/Library/Keychains/System.keychain"
 
-// macOSForwarderPlistPath is overridable in tests.
-var macOSForwarderPlistPath = "/Library/LaunchDaemons/" + DarwinForwarderLabel + ".plist"
+// macOSForwarderPlistPath and isSSHOrHeadlessFn are overridable in tests.
+var (
+	macOSForwarderPlistPath = "/Library/LaunchDaemons/" + DarwinForwarderLabel + ".plist"
+	isSSHOrHeadlessFn       = func() bool {
+		return strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" ||
+			strings.TrimSpace(os.Getenv("SSH_TTY")) != "" ||
+			strings.TrimSpace(os.Getenv("SSH_CLIENT")) != ""
+	}
+)
 
 // InspectForwarderActive reports whether the macOS port-443 LaunchDaemon
 // forwarder is currently loaded/running in launchd.
@@ -54,9 +61,8 @@ func InspectSystemHTTPS(ctx context.Context, certs []TrustCert, bundlePath strin
 		Port443Path:   macOSForwarderPlistPath,
 		CABundlePath:  bundlePath,
 	}
-	trustedFPs := listMacOSTrustedTunnelerFPs(ctx)
 	for _, c := range certs {
-		c.Trusted = trustedFPs[strings.ToLower(c.Fingerprint)]
+		c.Trusted = isMacOSCertTrusted(ctx, c.Path)
 		if c.Local && c.Trusted {
 			st.LocalCATrusted = true
 		}
@@ -75,11 +81,6 @@ func PlanSystemHTTPSInstall(certs []TrustCert, binaryPath, targetAddr string, se
 		Platform:      "darwin",
 		RequiresAdmin: os.Geteuid() != 0,
 	}
-	for _, c := range certs {
-		plan.Commands = append(plan.Commands,
-			fmt.Sprintf("sudo security add-trusted-cert -d -r trustRoot -k %s %q", macOSSystemKeychain, c.Path),
-		)
-	}
 	if setupPort443 && strings.TrimSpace(binaryPath) != "" {
 		plist := RenderDarwinForwarderPlist(binaryPath, targetAddr, DefaultHTTPSPort)
 		plan.Files = append(plan.Files, PlanFile{
@@ -92,6 +93,11 @@ func PlanSystemHTTPSInstall(certs []TrustCert, binaryPath, targetAddr string, se
 			fmt.Sprintf("sudo launchctl bootout system/%s 2>/dev/null || true", DarwinForwarderLabel),
 			fmt.Sprintf("sudo launchctl bootstrap system %s", macOSForwarderPlistPath),
 			fmt.Sprintf("sudo launchctl kickstart -k system/%s", DarwinForwarderLabel),
+		)
+	}
+	for _, c := range certs {
+		plan.Commands = append(plan.Commands,
+			fmt.Sprintf("sudo security add-trusted-cert -d -r trustRoot -k %s %q", macOSSystemKeychain, c.Path),
 		)
 	}
 	return plan
@@ -116,19 +122,14 @@ func PlanSystemHTTPSUninstall(certs []TrustCert) SystemHTTPSPlan {
 	return plan
 }
 
-// InstallSystemHTTPS trusts all provided CA certs in macOS System Keychain and
-// (when setupPort443 is true) installs and starts the port-443 LaunchDaemon.
+// InstallSystemHTTPS installs and starts the port-443 LaunchDaemon (when
+// setupPort443 is true) and trusts all provided CA certs in macOS System
+// Keychain. Over SSH, macOS blocks security add-trusted-cert waiting for a GUI
+// dialog on the physical console, so CA trust is skipped cleanly with a
+// warning while port-443 setup still completes.
 func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, binaryPath, targetAddr, bundlePath string, setupPort443, interactive bool) (SystemHTTPSStatus, error) {
-	trustedFPs := listMacOSTrustedTunnelerFPs(ctx)
-	for _, c := range certs {
-		if trustedFPs[strings.ToLower(c.Fingerprint)] {
-			continue
-		}
-		if err := runSudo(ctx, interactive, "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", macOSSystemKeychain, c.Path); err != nil {
-			return SystemHTTPSStatus{}, fmt.Errorf("trust CA %s: %w", shortFP(c.Fingerprint), err)
-		}
-	}
-
+	// 1. Install port-443 LaunchDaemon first: works over SSH with plain sudo and
+	// never triggers a GUI authorization dialog.
 	if setupPort443 {
 		if strings.TrimSpace(binaryPath) == "" {
 			return SystemHTTPSStatus{}, errors.New("tunneler binary path is required to install port-443 forwarder")
@@ -151,7 +152,45 @@ func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, binaryPath, targ
 		}
 	}
 
-	return InspectSystemHTTPS(ctx, certs, bundlePath), nil
+	// 2. Trust any untrusted CA certificates in macOS System Keychain.
+	var untrusted []TrustCert
+	for _, c := range certs {
+		if !isMacOSCertTrusted(ctx, c.Path) {
+			untrusted = append(untrusted, c)
+		}
+	}
+
+	var trustWarning string
+	if len(untrusted) > 0 {
+		if isSSHOrHeadlessFn() {
+			trustWarning = `skipped macOS System Keychain CA trust over SSH (macOS requires a local GUI session to approve trust settings). Port 443 is ready; browsers on other Macs only need "tunneler route setup" locally, or run "tunneler route setup" on this Mac's desktop for local trust.`
+		} else {
+			for _, c := range untrusted {
+				if interactive {
+					fmt.Fprintf(os.Stderr, "Trusting %s (%s) in macOS System Keychain (approve the macOS prompt if shown)...\n", c.CommonName, shortFP(c.Fingerprint))
+				}
+				if err := runSudo(ctx, interactive, "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", macOSSystemKeychain, c.Path); err != nil {
+					return SystemHTTPSStatus{}, fmt.Errorf("trust CA %s: %w", shortFP(c.Fingerprint), err)
+				}
+			}
+		}
+	}
+
+	st := InspectSystemHTTPS(ctx, certs, bundlePath)
+	st.TrustWarning = trustWarning
+	return st, nil
+}
+
+func isMacOSCertTrusted(ctx context.Context, certPath string) bool {
+	if strings.TrimSpace(certPath) == "" {
+		return false
+	}
+	if _, err := os.Stat(certPath); err != nil {
+		return false
+	}
+	// -L checks local trust stores without network OCSP/CRL lookups (~13ms).
+	cmd := exec.CommandContext(ctx, "security", "verify-cert", "-L", "-c", certPath)
+	return cmd.Run() == nil
 }
 
 // UninstallSystemHTTPS removes tunneler CA certs from macOS System Keychain

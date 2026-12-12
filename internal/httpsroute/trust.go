@@ -33,6 +33,7 @@ type SystemHTTPSStatus struct {
 	Port443Path    string      `json:"port_443_path,omitempty"`
 	Port443Detail  string      `json:"port_443_detail,omitempty"`
 	CABundlePath   string      `json:"ca_bundle_path,omitempty"`
+	TrustWarning   string      `json:"trust_warning,omitempty"`
 }
 
 // SystemHTTPSPlan describes files and shell commands for --print dry runs and

@@ -70,3 +70,38 @@ func TestDarwinForwarderPlistAndManagedSafety(t *testing.T) {
 		t.Fatalf("expected plist to be deleted, stat err=%v", err)
 	}
 }
+
+func TestDarwinSSHSkipsKeychainTrustAndInstallsForwarder(t *testing.T) {
+	tmpDir := t.TempDir()
+	ca, err := EnsureLocalCA(filepath.Join(tmpDir, "tls"), "mac-studio", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA: %v", err)
+	}
+
+	origPath := macOSForwarderPlistPath
+	origSSH := isSSHOrHeadlessFn
+	testPlist := filepath.Join(tmpDir, DarwinForwarderLabel+".plist")
+	macOSForwarderPlistPath = testPlist
+	isSSHOrHeadlessFn = func() bool { return true }
+	t.Cleanup(func() {
+		macOSForwarderPlistPath = origPath
+		isSSHOrHeadlessFn = origSSH
+	})
+
+	certs := []TrustCert{{
+		Fingerprint: ca.Fingerprint(),
+		CommonName:  ca.RootCert().Subject.CommonName,
+		Path:        ca.RootCertPath(),
+		Local:       true,
+	}}
+	st, err := InstallSystemHTTPS(context.Background(), certs, "/usr/local/bin/tunneler", DefaultFallbackListenAddr, ca.BundlePath(), true, true)
+	if err != nil {
+		t.Fatalf("InstallSystemHTTPS over SSH should not fail: %v", err)
+	}
+	if !st.Port443Ready {
+		t.Fatalf("expected Port443Ready=true over SSH, got %+v", st)
+	}
+	if !strings.Contains(st.TrustWarning, "SSH") {
+		t.Fatalf("expected SSH TrustWarning, got %q", st.TrustWarning)
+	}
+}
