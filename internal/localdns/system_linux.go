@@ -37,7 +37,8 @@ func InspectSystemResolver(ctx context.Context, domain, listenAddr string) Syste
 	st.Supported = true
 
 	if data, err := os.ReadFile(linuxSystemdUnitPath); err == nil {
-		if strings.Contains(string(data), ManagedMarker) {
+		managed, unitDomain := ParseLinuxSystemdUnit(string(data))
+		if managed && (unitDomain == "" || unitDomain == norm) {
 			st.Managed = true
 		}
 	}
@@ -56,8 +57,8 @@ func InspectSystemResolver(ctx context.Context, domain, listenAddr string) Syste
 	}
 	dnsText := strings.TrimSpace(string(dnsOut))
 	domText := strings.TrimSpace(string(domOut))
-	hasTarget := strings.Contains(dnsText, wantTarget)
-	hasDomain := strings.Contains(strings.ToLower(domText), "~"+norm)
+	hasTarget := linuxResolvectlHasToken(dnsText, wantTarget, false)
+	hasDomain := linuxResolvectlHasToken(domText, "~"+norm, true)
 	if hasTarget && hasDomain {
 		st.Configured = true
 		st.Target = wantTarget
@@ -174,6 +175,10 @@ func InstallSystemResolver(ctx context.Context, domain, listenAddr string, inter
 // UninstallSystemResolver disables and removes the tunneler-dns systemd unit
 // and reverts loopback split-DNS settings.
 func UninstallSystemResolver(ctx context.Context, domain string, interactive bool) (bool, error) {
+	norm, err := NormalizeDomain(domain)
+	if err != nil {
+		return false, err
+	}
 	existing, err := os.ReadFile(linuxSystemdUnitPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -181,8 +186,12 @@ func UninstallSystemResolver(ctx context.Context, domain string, interactive boo
 	if err != nil {
 		return false, err
 	}
-	if !strings.Contains(string(existing), ManagedMarker) {
+	managed, unitDomain := ParseLinuxSystemdUnit(string(existing))
+	if !managed {
 		return false, fmt.Errorf("%s is not managed by tunneler; refusing to delete it", linuxSystemdUnitPath)
+	}
+	if unitDomain != "" && unitDomain != norm {
+		return false, nil
 	}
 	script := `systemctl disable --now tunneler-dns.service >/dev/null 2>&1 || true; rm -f "$1" && systemctl daemon-reload && (resolvectl revert lo >/dev/null 2>&1 || true)`
 	if err := runLinuxPrivileged(ctx, interactive, "sh", "-c", script, "_", linuxSystemdUnitPath); err != nil {
@@ -192,9 +201,19 @@ func UninstallSystemResolver(ctx context.Context, domain string, interactive boo
 }
 
 func detectSystemdResolved(ctx context.Context) (resolvectlPath string, version int, ok bool) {
-	p, err := exec.LookPath("resolvectl")
-	if err != nil {
-		return "", 0, false
+	var p string
+	for _, candidate := range []string{"/usr/bin/resolvectl", "/bin/resolvectl"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			p = candidate
+			break
+		}
+	}
+	if p == "" {
+		found, err := exec.LookPath("resolvectl")
+		if err != nil {
+			return "", 0, false
+		}
+		p = found
 	}
 	if err := exec.CommandContext(ctx, p, "status").Run(); err != nil {
 		return p, 0, false

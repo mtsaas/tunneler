@@ -102,7 +102,8 @@ func RenderLinuxSystemdUnit(resolvectlPath, domain, host string, port int) strin
 	b.WriteString("[Unit]\n")
 	fmt.Fprintf(&b, "Description=Tunneler split-DNS for .%s\n", domain)
 	b.WriteString("After=systemd-resolved.service\n")
-	b.WriteString("Wants=systemd-resolved.service\n\n")
+	b.WriteString("Wants=systemd-resolved.service\n")
+	b.WriteString("PartOf=systemd-resolved.service\n\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=oneshot\n")
 	b.WriteString("RemainAfterExit=yes\n")
@@ -112,4 +113,40 @@ func RenderLinuxSystemdUnit(resolvectlPath, domain, host string, port int) strin
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
 	return b.String()
+}
+
+// ParseLinuxSystemdUnit inspects a tunneler-dns systemd unit and returns
+// whether it carries the tunneler marker and the configured split-DNS domain.
+func ParseLinuxSystemdUnit(content string) (managed bool, domain string) {
+	for line := range strings.Lines(content) {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, ManagedMarker) {
+			managed = true
+		}
+		if !strings.HasPrefix(trimmed, "ExecStart=") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(trimmed, "ExecStart="))
+		for i := 0; i+2 < len(fields); i++ {
+			if fields[i] == "domain" && fields[i+1] == "lo" && strings.HasPrefix(fields[i+2], "~") {
+				if norm, err := NormalizeDomain(strings.TrimPrefix(fields[i+2], "~")); err == nil {
+					domain = norm
+				}
+			}
+		}
+	}
+	return managed, domain
+}
+
+func linuxResolvectlHasToken(output, want string, fold bool) bool {
+	for _, field := range strings.Fields(output) {
+		if fold {
+			if strings.EqualFold(field, want) {
+				return true
+			}
+		} else if field == want {
+			return true
+		}
+	}
+	return false
 }

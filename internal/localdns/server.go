@@ -19,11 +19,14 @@ import (
 )
 
 const (
-	maxUDPMessageSize = 512
-	maxEDNSBufferSize = 1232
-	tcpReadTimeout    = 3 * time.Second
-	tcpWriteTimeout   = 3 * time.Second
-	maxTCPMessageSize = 65535
+	maxUDPMessageSize  = 512
+	maxEDNSBufferSize  = 1232
+	tcpReadTimeout     = 3 * time.Second
+	tcpWriteTimeout    = 3 * time.Second
+	maxTCPMessageSize  = 65535
+	maxTCPRequestBytes = 4096
+	maxTCPConns        = 64
+	rcodeBadVers       = dnsmessage.RCode(16)
 )
 
 // Server is an unprivileged local authoritative DNS responder (UDP + TCP)
@@ -37,6 +40,7 @@ type Server struct {
 	mu        sync.Mutex
 	udpConn   net.PacketConn
 	tcpLn     net.Listener
+	activeTCP map[net.Conn]struct{}
 	boundAddr string
 	closed    bool
 	wg        sync.WaitGroup
@@ -102,6 +106,7 @@ func (s *Server) Start() error {
 
 	s.udpConn = udpConn
 	s.tcpLn = tcpLn
+	s.activeTCP = make(map[net.Conn]struct{})
 	s.boundAddr = actualAddr
 
 	s.wg.Add(2)
@@ -110,7 +115,8 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Close shuts down both UDP and TCP listeners and waits for handler goroutines.
+// Close shuts down both UDP and TCP listeners, closes any active TCP connections,
+// and waits for handler goroutines.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -120,6 +126,10 @@ func (s *Server) Close() error {
 	s.closed = true
 	udpConn := s.udpConn
 	tcpLn := s.tcpLn
+	conns := make([]net.Conn, 0, len(s.activeTCP))
+	for c := range s.activeTCP {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
 
 	var errs []error
@@ -133,47 +143,86 @@ func (s *Server) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	s.wg.Wait()
 	return errors.Join(errs...)
+}
+
+func (s *Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 func (s *Server) serveUDP(pc net.PacketConn) {
 	defer s.wg.Done()
 	buf := make([]byte, 4096)
+	var backoff time.Duration
 	for {
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || s.isClosed() {
 				return
 			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			time.Sleep(backoff)
 			continue
 		}
-		packet := make([]byte, n)
-		copy(packet, buf[:n])
-		go func(raw []byte, remote net.Addr) {
-			resp := s.HandlePacket(raw, false)
-			if len(resp) == 0 {
-				return
-			}
-			_, _ = pc.WriteTo(resp, remote)
-		}(packet, addr)
+		backoff = 0
+		resp := s.HandlePacket(buf[:n], false)
+		if len(resp) == 0 {
+			continue
+		}
+		_, _ = pc.WriteTo(resp, addr)
 	}
 }
 
 func (s *Server) serveTCP(ln net.Listener) {
 	defer s.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || s.isClosed() {
+				return
+			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			time.Sleep(backoff)
+			continue
+		}
+		backoff = 0
+
+		s.mu.Lock()
+		if s.closed || len(s.activeTCP) >= maxTCPConns {
+			s.mu.Unlock()
+			_ = conn.Close()
+			if s.isClosed() {
 				return
 			}
 			continue
 		}
+		s.activeTCP[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
+
 		go func(c net.Conn) {
 			defer s.wg.Done()
-			defer c.Close()
+			defer func() {
+				s.mu.Lock()
+				delete(s.activeTCP, c)
+				s.mu.Unlock()
+				_ = c.Close()
+			}()
 			s.handleTCPConn(c)
 		}(conn)
 	}
@@ -187,7 +236,7 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 			return
 		}
 		msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		if msgLen == 0 || msgLen > maxTCPMessageSize {
+		if msgLen == 0 || msgLen > maxTCPRequestBytes {
 			return
 		}
 		req := make([]byte, msgLen)
@@ -243,9 +292,10 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 		return packSimpleResponse(respHdr, dnsmessage.Question{}, false)
 	}
 
-	// Inspect remaining sections for EDNS0 OPT record (UDP payload size).
+	// Inspect remaining sections for EDNS0 OPT record (UDP payload size & version).
 	maxUDP := maxUDPMessageSize
 	hasEDNS := false
+	ednsBadVersion := false
 	_ = p.SkipAllQuestions()
 	_ = p.SkipAllAnswers()
 	_ = p.SkipAllAuthorities()
@@ -256,6 +306,9 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 		}
 		if rh.Type == dnsmessage.TypeOPT {
 			hasEDNS = true
+			if (rh.TTL>>16)&0xff != 0 {
+				ednsBadVersion = true
+			}
 			if int(rh.Class) > maxUDP {
 				maxUDP = min(int(rh.Class), maxEDNSBufferSize)
 			}
@@ -263,6 +316,11 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 		if err := p.SkipAdditional(); err != nil {
 			break
 		}
+	}
+	if ednsBadVersion {
+		respHdr.Authoritative = false
+		respHdr.RCode = rcodeBadVers
+		return packResponse(respHdr, q, nil, nil, true, isTCP, maxUDP)
 	}
 
 	if q.Class != dnsmessage.ClassINET && q.Class != dnsmessage.ClassANY {
@@ -361,9 +419,19 @@ func buildAAAARecords(name dnsmessage.Name, ips []netip.Addr) []dnsmessage.Resou
 }
 
 func syntheticSOA(domain string) dnsmessage.Resource {
-	zoneName := dnsmessage.MustNewName(strings.TrimSuffix(domain, ".") + ".")
-	nsName := dnsmessage.MustNewName("ns." + strings.TrimSuffix(domain, ".") + ".")
-	mboxName := dnsmessage.MustNewName("hostmaster." + strings.TrimSuffix(domain, ".") + ".")
+	base := strings.TrimSuffix(domain, ".") + "."
+	zoneName, err := dnsmessage.NewName(base)
+	if err != nil {
+		zoneName = dnsmessage.MustNewName(DefaultDomain + ".")
+	}
+	nsName, err := dnsmessage.NewName("ns." + base)
+	if err != nil {
+		nsName = zoneName
+	}
+	mboxName, err := dnsmessage.NewName("hostmaster." + base)
+	if err != nil {
+		mboxName = zoneName
+	}
 	return dnsmessage.Resource{
 		Header: dnsmessage.ResourceHeader{
 			Name:  zoneName,
@@ -397,6 +465,11 @@ func packSimpleResponse(hdr dnsmessage.Header, q dnsmessage.Question, includeQ b
 }
 
 func packResponse(hdr dnsmessage.Header, q dnsmessage.Question, answers []dnsmessage.Resource, authority *dnsmessage.Resource, includeEDNS, isTCP bool, maxUDP int) []byte {
+	extRCode := hdr.RCode
+	hdr.RCode = extRCode & 0x0f
+	if extRCode > 0x0f {
+		includeEDNS = true
+	}
 	build := func(h dnsmessage.Header, ans []dnsmessage.Resource, auth *dnsmessage.Resource) ([]byte, error) {
 		b := dnsmessage.NewBuilder(nil, h)
 		b.EnableCompression()
@@ -442,7 +515,7 @@ func packResponse(hdr dnsmessage.Header, q dnsmessage.Question, answers []dnsmes
 				return nil, err
 			}
 			var optHdr dnsmessage.ResourceHeader
-			_ = optHdr.SetEDNS0(maxEDNSBufferSize, dnsmessage.RCodeSuccess, false)
+			_ = optHdr.SetEDNS0(maxEDNSBufferSize, extRCode, false)
 			if err := b.OPTResource(optHdr, dnsmessage.OPTResource{}); err != nil {
 				return nil, err
 			}

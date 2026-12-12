@@ -82,7 +82,8 @@ $ tunneler dns setup --print`,
 		Args: usage(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			if portFlag != 0 && strings.TrimSpace(listenFlag) != "" {
+			portChanged := cmd.Flags().Changed("port")
+			if portChanged && strings.TrimSpace(listenFlag) != "" {
 				return usageError{errors.New("cannot specify both --port and --listen")}
 			}
 
@@ -111,7 +112,7 @@ $ tunneler dns setup --print`,
 				if err := localdns.ValidateListenAddr(targetListen, false); err != nil {
 					return usageError{err}
 				}
-			} else if portFlag != 0 {
+			} else if portChanged {
 				if portFlag < 1 || portFlag > 65535 {
 					return usageError{fmt.Errorf("--port must be between 1 and 65535, not %d", portFlag)}
 				}
@@ -164,8 +165,11 @@ $ tunneler dns setup --print`,
 
 			// Refresh peer zones for output and optional live verification.
 			zones, _ := loadDNSView(ctx, cfg, rt, daemonAlive)
+			if zones == nil {
+				zones = []localdns.PeerZone{}
+			}
 			var verifiedHost string
-			var verifiedIPs []string
+			verifiedIPs := []string{}
 			var verifyErr string
 			if daemonAlive && rt.Running {
 				if sampleHost := pickVerificationHost(zones, targetDomain); sampleHost != "" {
@@ -401,6 +405,12 @@ func dnsStatusCmd() *cobra.Command {
 				fmt.Fprintf(&b, "\n  Warning:      %d peer DNS label collision(s) detected (see \"tunneler dns list\")", conflictCount)
 			}
 
+			if zones == nil {
+				zones = []localdns.PeerZone{}
+			}
+			if rules == nil {
+				rules = []localdns.ResolvedRule{}
+			}
 			result(map[string]any{
 				"daemon_running": daemonAlive && rt.Running,
 				"daemon_pid":     rt.DaemonPID,
@@ -938,7 +948,7 @@ $ tunneler dns resolve mac-studio.tunneler`,
 			sysStatus := localdns.InspectSystemResolver(ctx, domain, listen)
 
 			// 1. Direct query to local DNS responder.
-			var respIPs []string
+			respIPs := []string{}
 			var respRCode string
 			var respLatencyMs float64
 			var respErr string
@@ -956,7 +966,7 @@ $ tunneler dns resolve mac-studio.tunneler`,
 			}
 
 			// 2. System OS resolver lookup.
-			var osIPs []string
+			osIPs := []string{}
 			var osErr string
 			osCtx, osCancel := context.WithTimeout(ctx, 3*time.Second)
 			lookedUp, lErr := net.DefaultResolver.LookupNetIP(osCtx, "ip", hostname)

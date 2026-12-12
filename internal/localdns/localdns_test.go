@@ -542,7 +542,99 @@ func TestMacOSResolverRenderAndParse(t *testing.T) {
 	}
 
 	unit := RenderLinuxSystemdUnit("/usr/bin/resolvectl", "tunneler", "127.0.0.1", 15353)
-	if !strings.Contains(unit, ManagedMarker) || !strings.Contains(unit, "dns lo 127.0.0.1:15353") || !strings.Contains(unit, "domain lo ~tunneler") {
+	if !strings.Contains(unit, ManagedMarker) ||
+		!strings.Contains(unit, "PartOf=systemd-resolved.service") ||
+		!strings.Contains(unit, "dns lo 127.0.0.1:15353") ||
+		!strings.Contains(unit, "domain lo ~tunneler") {
 		t.Fatalf("unexpected Linux systemd unit:\n%s", unit)
+	}
+	uManaged, uDomain := ParseLinuxSystemdUnit(unit)
+	if !uManaged || uDomain != "tunneler" {
+		t.Fatalf("ParseLinuxSystemdUnit = (%v, %q), want (true, tunneler)", uManaged, uDomain)
+	}
+	if linuxResolvectlHasToken("Link 1 (lo): ~tunneler2", "~tunneler", true) {
+		t.Fatal("linuxResolvectlHasToken should not prefix-match ~tunneler2 for ~tunneler")
+	}
+	if !linuxResolvectlHasToken("Link 1 (lo): ~TUNNELER", "~tunneler", true) {
+		t.Fatal("linuxResolvectlHasToken should match ~tunneler case-insensitively")
+	}
+	if linuxResolvectlHasToken("Link 1 (lo): 127.0.0.1:15353", "127.0.0.1:1535", false) {
+		t.Fatal("linuxResolvectlHasToken should not prefix-match port 1535 against 15353")
+	}
+}
+
+func TestServerHardening_BADVERS_LongDomain_TCPShutdown(t *testing.T) {
+	// Long domain (> 240 bytes) rejected by NormalizeDomain, and syntheticSOA never panics.
+	longDomain := strings.Repeat("a.", 121) + "b"
+	if _, err := NormalizeDomain(longDomain); err == nil {
+		t.Fatalf("NormalizeDomain(%d bytes) succeeded, want error", len(longDomain))
+	}
+	soa := syntheticSOA(strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." + strings.Repeat("c", 60) + "." + strings.Repeat("d", 60))
+	if soa.Header.Type != dnsmessage.TypeSOA {
+		t.Fatalf("syntheticSOA returned unexpected type %v", soa.Header.Type)
+	}
+
+	tbl := BuildTable(t.Context(), BuildInput{
+		Domain: "tunneler",
+		Peers:  []authpeer.TrustedPeer{{Name: "mac-studio", Address: "100.84.12.9:41920"}},
+	})
+	srv := NewServer("127.0.0.1:0", tbl, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Server.Start: %v", err)
+	}
+
+	// EDNS version 1 must return BADVERS (extended RCode 16: header rcode 0, OPT ext-rcode 1).
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4321, RecursionDesired: true})
+	_ = b.StartQuestions()
+	_ = b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("mac-studio.tunneler."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	})
+	_ = b.StartAdditionals()
+	optHdr := dnsmessage.ResourceHeader{
+		Name:  dnsmessage.MustNewName("."),
+		Type:  dnsmessage.TypeOPT,
+		Class: dnsmessage.Class(1232),
+		TTL:   1 << 16, // EDNS version 1
+	}
+	_ = b.OPTResource(optHdr, dnsmessage.OPTResource{})
+	req, err := b.Finish()
+	if err != nil {
+		t.Fatalf("build EDNS1 query: %v", err)
+	}
+	resp := srv.HandlePacket(req, false)
+	var p dnsmessage.Parser
+	hdr, err := p.Start(resp)
+	if err != nil {
+		t.Fatalf("parse BADVERS response: %v", err)
+	}
+	_ = p.SkipAllQuestions()
+	_ = p.SkipAllAnswers()
+	_ = p.SkipAllAuthorities()
+	addHdr, err := p.AdditionalHeader()
+	if err != nil || addHdr.Type != dnsmessage.TypeOPT {
+		t.Fatalf("BADVERS missing OPT record: hdr=%+v err=%v", addHdr, err)
+	}
+	fullRCode := dnsmessage.RCode(uint16(hdr.RCode) | uint16(addHdr.TTL>>24)<<4)
+	if fullRCode != rcodeBadVers {
+		t.Fatalf("EDNS1 response extended RCode = %d, want %d (BADVERS)", fullRCode, rcodeBadVers)
+	}
+
+	// Open an idle TCP connection and verify Close() returns promptly without blocking on tcpReadTimeout.
+	conn, err := net.DialTimeout("tcp", srv.BoundAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial TCP: %v", err)
+	}
+	defer conn.Close()
+	// Give accept loop a moment to register the connection.
+	time.Sleep(30 * time.Millisecond)
+
+	closeStart := time.Now()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Fatalf("Server.Close took %v with idle TCP client (want < 1s)", elapsed)
 	}
 }

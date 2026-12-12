@@ -38,10 +38,10 @@ const (
 	DefaultWindowsListenAddr = "127.53.0.1:53"
 
 	// DefaultTTL is the DNS record TTL (seconds) for positive answers.
-	DefaultTTL = 15
+	DefaultTTL = 2
 
 	// NegativeTTL is the SOA negative caching TTL (seconds) for NXDOMAIN/NODATA.
-	NegativeTTL = 5
+	NegativeTTL = 2
 
 	// SelfPeerName is the reserved peer target name for the local machine.
 	SelfPeerName = "self"
@@ -67,7 +67,7 @@ func NormalizeDomain(raw string) (string, error) {
 	if s == "" {
 		return "", errors.New("domain cannot be empty")
 	}
-	if len(s) > 253 {
+	if len(s) > 240 {
 		return "", fmt.Errorf("domain %q exceeds maximum DNS length", raw)
 	}
 	if strings.Contains(s, "..") {
