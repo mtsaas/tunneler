@@ -235,8 +235,14 @@ func TestRouteCLILocalAndRemotePeerLifecycle(t *testing.T) {
 		PIDPruneInterval:   50 * time.Millisecond,
 		ProbeInterval:      100 * time.Millisecond,
 	}
+	mgrDone := make(chan struct{})
 	go func() {
+		defer close(mgrDone)
 		_ = mgr.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-mgrDone
 	}()
 	select {
 	case <-mgr.Ready():
