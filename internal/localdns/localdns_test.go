@@ -704,3 +704,81 @@ func TestServerLoopbackHostsOverride(t *testing.T) {
 		t.Fatalf("after clear IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
 	}
 }
+
+func TestServerLoopbackZonesSubdomainRouting(t *testing.T) {
+	peerV4 := netip.MustParseAddr("100.101.168.60")
+	peerV6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	tbl := BuildTable(t.Context(), BuildInput{
+		Domain: "tunneler",
+		Peers: []authpeer.TrustedPeer{
+			{Name: "clarks-mac-studio", Address: peerV4.String() + ":47391"},
+		},
+		Rules: []Rule{
+			{ID: "r1", Pattern: "db.clarks-mac-studio.tunneler", Peer: "clarks-mac-studio"},
+		},
+		Tailscale: &authpeer.TailscaleNetworkStatus{
+			Peers: []authpeer.TailscalePeerInfo{
+				{ShortName: "clarks-mac-studio", IPs: []netip.Addr{peerV4, peerV6}},
+			},
+		},
+	})
+
+	srv := NewServer("127.0.0.1:0", tbl, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	srv.SetLoopbackZones(map[string]struct{}{
+		"clarks-mac-studio.tunneler": {},
+	})
+
+	// 1. Strict subdomains of a loopback zone resolve to 127.0.0.1.
+	for _, host := range []string{"slot1.clarks-mac-studio.tunneler", "api.slot1.clarks-mac-studio.tunneler"} {
+		res, err := QueryServer(t.Context(), srv.BoundAddr(), host)
+		if err != nil {
+			t.Fatalf("QueryServer %s: %v", host, err)
+		}
+		if res.RCode != dnsmessage.RCodeSuccess || len(res.IPs) != 1 || res.IPs[0].String() != "127.0.0.1" {
+			t.Fatalf("%s IPs = %+v, want [127.0.0.1]", host, res.IPs)
+		}
+	}
+
+	// 2. Bare zone apex keeps resolving to the peer's real Tailscale IPs (for SSH/TCP).
+	res, err := QueryServer(t.Context(), srv.BoundAddr(), "clarks-mac-studio.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer apex: %v", err)
+	}
+	if len(res.IPs) != 2 || res.IPs[0] != peerV4 || res.IPs[1] != peerV6 {
+		t.Fatalf("apex IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
+	}
+
+	// 3. Explicit custom DNS rule retains precedence over wildcard zone loopback.
+	res, err = QueryServer(t.Context(), srv.BoundAddr(), "db.clarks-mac-studio.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer custom rule: %v", err)
+	}
+	if len(res.IPs) != 2 || res.IPs[0] != peerV4 || res.IPs[1] != peerV6 {
+		t.Fatalf("custom rule IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
+	}
+
+	// 4. Unknown peer remains NXDOMAIN.
+	res, err = QueryServer(t.Context(), srv.BoundAddr(), "slot1.unknown-peer.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer unknown peer: %v", err)
+	}
+	if res.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("unknown peer RCode = %v, want NXDOMAIN", res.RCode)
+	}
+
+	// 5. Clearing loopback zones restores Tailscale IPs for subdomains.
+	srv.SetLoopbackZones(nil)
+	res, err = QueryServer(t.Context(), srv.BoundAddr(), "slot1.clarks-mac-studio.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer after clear: %v", err)
+	}
+	if len(res.IPs) != 2 || res.IPs[0] != peerV4 || res.IPs[1] != peerV6 {
+		t.Fatalf("after clear IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
+	}
+}
+

@@ -61,6 +61,7 @@ type Manager struct {
 	lastState      RuntimeState
 	lastStateBytes []byte
 	loopbackHosts  map[string]struct{}
+	loopbackZones  map[string]struct{}
 }
 
 // SetLoopbackHosts configures the set of in-zone hostnames (such as active
@@ -76,6 +77,22 @@ func (m *Manager) SetLoopbackHosts(hosts map[string]struct{}) {
 	m.mu.Unlock()
 	if srv != nil {
 		srv.SetLoopbackHosts(cp)
+	}
+}
+
+// SetLoopbackZones configures zone roots (such as "clarks-mac-studio.tunneler")
+// whose strict subdomains resolve to 127.0.0.1 for local HTTPS SNI passthrough.
+func (m *Manager) SetLoopbackZones(zones map[string]struct{}) {
+	cp := make(map[string]struct{}, len(zones))
+	for z := range zones {
+		cp[z] = struct{}{}
+	}
+	m.mu.Lock()
+	m.loopbackZones = cp
+	srv := m.srv
+	m.mu.Unlock()
+	if srv != nil {
+		srv.SetLoopbackZones(cp)
 	}
 }
 
@@ -257,9 +274,13 @@ func (m *Manager) ensureListener(desiredListen string, tbl *Table, now time.Time
 	newSrv := NewServer(desiredListen, tbl, m.Log)
 	m.mu.Lock()
 	lh := m.loopbackHosts
+	lz := m.loopbackZones
 	m.mu.Unlock()
 	if len(lh) > 0 {
 		newSrv.SetLoopbackHosts(lh)
+	}
+	if len(lz) > 0 {
+		newSrv.SetLoopbackZones(lz)
 	}
 	m.lastBindTry = now
 	if err := newSrv.Start(); err != nil {

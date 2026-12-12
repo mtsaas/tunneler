@@ -401,6 +401,7 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 		}
 		if dnsMgr != nil {
 			routeMgr.OnLoopbackRoutesChanged = dnsMgr.SetLoopbackHosts
+			routeMgr.OnLoopbackZonesChanged = dnsMgr.SetLoopbackZones
 		}
 		routePeerSrv = &httpsroute.PeerServer{
 			Manager:     routeMgr,

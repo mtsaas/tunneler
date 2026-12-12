@@ -37,6 +37,7 @@ type Server struct {
 
 	table         atomic.Pointer[Table]
 	loopbackHosts atomic.Pointer[map[string]struct{}]
+	loopbackZones atomic.Pointer[map[string]struct{}]
 
 	mu        sync.Mutex
 	udpConn   net.PacketConn
@@ -82,6 +83,22 @@ func (s *Server) SetLoopbackHosts(hosts map[string]struct{}) {
 		}
 	}
 	s.loopbackHosts.Store(&cp)
+}
+
+// SetLoopbackZones atomically updates the set of zone roots (for example
+// "clarks-mac-studio.tunneler") whose strict subdomains (*.\<zone\>) should
+// resolve to 127.0.0.1 for HTTPS SNI passthrough. Bare zone apexes (such as
+// "clarks-mac-studio.tunneler") continue resolving to the peer's Tailscale IP
+// for SSH/non-HTTPS traffic, and explicit custom DNS rules retain precedence.
+func (s *Server) SetLoopbackZones(zones map[string]struct{}) {
+	cp := make(map[string]struct{}, len(zones))
+	for z := range zones {
+		key := strings.Trim(strings.ToLower(strings.TrimSpace(z)), ".")
+		if key != "" {
+			cp[key] = struct{}{}
+		}
+	}
+	s.loopbackZones.Store(&cp)
 }
 
 // Table returns the currently active resolution table.
@@ -366,11 +383,21 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 
 	ips := match.IPs
 	found := match.Found
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
+	overridden := false
 	if lh := s.loopbackHosts.Load(); lh != nil && len(*lh) > 0 {
-		key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
 		if _, ok := (*lh)[key]; ok {
 			ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
 			found = true
+			overridden = true
+		}
+	}
+	if !overridden && match.Source != "rule" {
+		if lz := s.loopbackZones.Load(); lz != nil && len(*lz) > 0 {
+			if matchesLoopbackZoneSubdomain(key, *lz) {
+				ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+				found = true
+			}
 		}
 	}
 
@@ -732,3 +759,16 @@ func parseAnswerIPs(p *dnsmessage.Parser, rcode dnsmessage.RCode) (dnsmessage.RC
 	}
 	return rcode, ips, nil
 }
+
+// matchesLoopbackZoneSubdomain reports whether host is a strict subdomain of
+// any zone in zones (e.g. "slot1.studio.tunneler" matches "studio.tunneler",
+// while bare "studio.tunneler" does not).
+func matchesLoopbackZoneSubdomain(host string, zones map[string]struct{}) bool {
+	for z := range zones {
+		if len(host) > len(z)+1 && strings.HasSuffix(host, "."+z) {
+			return true
+		}
+	}
+	return false
+}
+

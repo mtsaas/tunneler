@@ -982,3 +982,294 @@ func TestManagerPeerSyncAndLoopbackHosts(t *testing.T) {
 		return hasLocal && !hasRemote
 	}, "remote route removed from loopback hosts")
 }
+
+func TestProxyHTMLAndPlainTextErrorPages(t *testing.T) {
+	// Reserve an unreachable loopback port for deterministic 502 testing.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	proxy := NewProxy(nil)
+	proxy.UpdateRoutes([]Route{
+		{Name: "demo", Target: "http://" + deadAddr},
+	}, "clarks-mac-studio", "tunneler", false, nil)
+	proxy.UpdateDisplayRoutes(443, []ActiveRoute{
+		{Name: "demo", Host: "demo.clarks-mac-studio.tunneler", URL: "https://demo.clarks-mac-studio.tunneler", Status: "down"},
+	})
+
+	// 1. Browser 404 gets escaped HTML with active routes and no internal targets leaked.
+	reqHTML := httptest.NewRequest(http.MethodGet, "https://slot1.clarks-mac-studio.tunneler/dev/style-guide", nil)
+	reqHTML.Host = "slot1.clarks-mac-studio.tunneler"
+	reqHTML.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, reqHTML)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("HTML 404 status = %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("HTML 404 Content-Type = %q, want text/html", ct)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp == "" {
+		t.Fatalf("HTML 404 missing Content-Security-Policy header")
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"slot1.clarks-mac-studio.tunneler",
+		"clarks-mac-studio",
+		"https://demo.clarks-mac-studio.tunneler",
+		"tunneler route add slot1 &lt;port&gt; --on clarks-mac-studio",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("HTML 404 missing %q\nbody:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, deadAddr) {
+		t.Fatalf("HTML 404 leaked internal upstream address %q", deadAddr)
+	}
+
+	// 2. Crafted Host header is HTML-escaped (no reflected XSS).
+	reqXSS := httptest.NewRequest(http.MethodGet, "https://example.tunneler/", nil)
+	reqXSS.Host = "<script>alert(1)</script>.tunneler"
+	reqXSS.Header.Set("Accept", "text/html")
+	recXSS := httptest.NewRecorder()
+	proxy.ServeHTTP(recXSS, reqXSS)
+	if strings.Contains(recXSS.Body.String(), "<script>alert(1)</script>") {
+		t.Fatalf("HTML 404 did not escape Host header")
+	}
+
+	// 3. CLI / curl 404 gets plain text.
+	reqPlain := httptest.NewRequest(http.MethodGet, "https://slot1.clarks-mac-studio.tunneler/", nil)
+	reqPlain.Host = "slot1.clarks-mac-studio.tunneler"
+	reqPlain.Header.Set("Accept", "*/*")
+	recPlain := httptest.NewRecorder()
+	proxy.ServeHTTP(recPlain, reqPlain)
+	if ct := recPlain.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("plain 404 Content-Type = %q, want text/plain", ct)
+	}
+
+	// 4. Browser 502 gets HTML without leaking internal upstream address.
+	req502 := httptest.NewRequest(http.MethodGet, "https://demo.clarks-mac-studio.tunneler/", nil)
+	req502.Host = "demo.clarks-mac-studio.tunneler"
+	req502.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec502 := httptest.NewRecorder()
+	proxy.ServeHTTP(rec502, req502)
+	if rec502.Code != http.StatusBadGateway {
+		t.Fatalf("HTML 502 status = %d, want 502", rec502.Code)
+	}
+	if ct := rec502.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("HTML 502 Content-Type = %q, want text/html", ct)
+	}
+	if strings.Contains(rec502.Body.String(), deadAddr) {
+		t.Fatalf("HTML 502 leaked internal upstream address %q", deadAddr)
+	}
+	if !strings.Contains(rec502.Body.String(), "demo.clarks-mac-studio.tunneler") {
+		t.Fatalf("HTML 502 missing hostname")
+	}
+}
+
+func TestSNIMuxZoneFallbackPassthrough(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	localCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "local-tls"), "macbook", "tunneler")
+	if err != nil {
+		t.Fatalf("local EnsureLocalCA: %v", err)
+	}
+	remoteCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "remote-tls"), "studio", "tunneler")
+	if err != nil {
+		t.Fatalf("remote EnsureLocalCA: %v", err)
+	}
+
+	// Remote peer proxy has NO routes registered; browser should still reach its 404 HTML page.
+	remoteProxy := NewProxy(nil)
+	remoteProxy.UpdateRoutes(nil, "studio", "tunneler", false, nil)
+	remoteLn, err := tls.Listen("tcp", "127.0.0.1:0", TLSConfig(remoteCA))
+	if err != nil {
+		t.Fatalf("remote tls.Listen: %v", err)
+	}
+	remoteSrv := &http.Server{Handler: remoteProxy}
+	go func() { _ = remoteSrv.Serve(remoteLn) }()
+	defer func() {
+		_ = remoteSrv.Close()
+		_ = remoteLn.Close()
+	}()
+
+	localProxy := NewProxy(nil)
+	localProxy.UpdateRoutes(nil, "macbook", "tunneler", false, nil)
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("local net.Listen: %v", err)
+	}
+	mux := NewSNIMuxListener(ctx, rawLn, nil, nil)
+	mux.SetRemoteZones(map[string]string{
+		"studio.tunneler": remoteLn.Addr().String(),
+	})
+	localSrv := &http.Server{Handler: localProxy}
+	go func() { _ = localSrv.Serve(tls.NewListener(mux, TLSConfig(localCA))) }()
+	defer func() {
+		_ = localSrv.Close()
+		_ = mux.Close()
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(localCA.RootCertPEM())
+	pool.AppendCertsFromPEM(remoteCA.RootCertPEM())
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+			DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dialCtx, network, rawLn.Addr().String())
+			},
+		},
+	}
+
+	// Unregistered subdomain under remote zone splices straight to remote peer's proxy.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://slot1.studio.tunneler/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Accept", "text/html")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET slot1.studio.tunneler: %v", err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || !strings.Contains(resp.TLS.PeerCertificates[0].Issuer.CommonName, "studio") {
+		t.Fatalf("expected remote studio CA cert via zero-MITM zone passthrough, got %+v", resp.TLS)
+	}
+	if !strings.Contains(string(bodyBytes), "studio") {
+		t.Fatalf("expected studio 404 HTML page, got: %s", string(bodyBytes))
+	}
+}
+
+func TestManagerZoneSyncSecurityAndStaleForwarderProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	authStore := authpeer.NewStore(filepath.Join(dir, "agent.json"))
+	if _, _, _, err := authStore.EnsureIdentityPEM(ctx, "macbook"); err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	if _, err := authStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "studio",
+		Address:     "100.101.168.60:47391",
+		Fingerprint: "deadbeef1234",
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	listenAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	routeStore := NewConfigStore(filepath.Join(dir, "routes.json"))
+	if err := routeStore.saveUnlocked(Config{Listen: listenAddr}); err != nil {
+		t.Fatalf("seed routes: %v", err)
+	}
+	dnsStore := localdns.NewConfigStore(filepath.Join(dir, "dns.json"))
+
+	var cbMu sync.Mutex
+	var gotZones map[string]struct{}
+
+	mgr := &Manager{
+		ConfigStore:        routeStore,
+		DNSStore:           dnsStore,
+		AuthStore:          authStore,
+		TLSDir:             filepath.Join(dir, "tls"),
+		StatePath:          filepath.Join(dir, "routes-state.json"),
+		SelfHostname:       "macbook",
+		Log:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		TailscaleStatus:    func(context.Context) *authpeer.TailscaleNetworkStatus { return nil },
+		DiscoverIPs:        func() []netip.Addr { return nil },
+		InspectFwd:         func(context.Context) (bool, bool, string) { return false, false, "" },
+		ProbeUpstreamFn:    func(context.Context, string) bool { return true },
+		ConfigPollInterval: 50 * time.Millisecond,
+		PeerSyncInterval:   60 * time.Millisecond,
+		ListPeerRoutesFn: func(_ context.Context, _ authpeer.PeerConfig) (*PeerRoutesResponse, error) {
+			// Peer has 0 legitimate routes, plus tries to advertise a spoofed route in self's zone.
+			return &PeerRoutesResponse{
+				Hostname:  "studio",
+				PeerLabel: "studio",
+				Domain:    "tunneler",
+				Running:   true,
+				ProxyPort: 15443,
+				Routes: []ActiveRoute{
+					{Name: "evil", Host: "evil.macbook.tunneler"},
+				},
+			}, nil
+		},
+		OnLoopbackZonesChanged: func(zones map[string]struct{}) {
+			cbMu.Lock()
+			defer cbMu.Unlock()
+			gotZones = make(map[string]struct{}, len(zones))
+			for k := range zones {
+				gotZones[k] = struct{}{}
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = mgr.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-mgr.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("manager did not become ready")
+	}
+
+	mgr.mu.Lock()
+	mgr.publicPort = DefaultHTTPSPort
+	mgr.mu.Unlock()
+	mgr.refreshSNITargetsAndDNS()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		_, hasSelf := gotZones["macbook.tunneler"]
+		_, hasPeer := gotZones["studio.tunneler"]
+		return hasSelf && hasPeer
+	}, "loopback zones containing self and peer even with 0 peer routes")
+
+	// Spoofed route in self's zone must have been rejected.
+	mgr.mu.Lock()
+	_, spoofed := mgr.remoteTargets["evil.macbook.tunneler"]
+	zoneTarget := mgr.remoteZones["studio.tunneler"]
+	mgr.mu.Unlock()
+	if spoofed {
+		t.Fatalf("peer was allowed to hijack evil.macbook.tunneler")
+	}
+	if zoneTarget != "100.101.168.60:15443" {
+		t.Fatalf("remoteZones[studio.tunneler] = %q, want 100.101.168.60:15443", zoneTarget)
+	}
+
+	// Simulate unreachable 127.0.0.1:443 (e.g. stale forwarder binary): loopback zones must clear.
+	mgr.mu.Lock()
+	mgr.hasLocal443 = false
+	mgr.mu.Unlock()
+	mgr.publishLoopbackHosts()
+	waitUntil(t, 2*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return len(gotZones) == 0
+	}, "loopback zones cleared when local 443 is unreachable")
+}
+

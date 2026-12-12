@@ -163,11 +163,12 @@ func parseClientHelloSNI(handshake []byte) string {
 // conflict such as tailscale serve on the remote peer. All other connections
 // are yielded by Accept for local TLS termination.
 type SNIMuxListener struct {
-	base    net.Listener
-	ctx     context.Context
-	cancel  context.CancelFunc
-	log     *slog.Logger
-	remotes atomic.Pointer[map[string]string]
+	base        net.Listener
+	ctx         context.Context
+	cancel      context.CancelFunc
+	log         *slog.Logger
+	remotes     atomic.Pointer[map[string]string]
+	remoteZones atomic.Pointer[map[string]string]
 
 	localCh   chan net.Conn
 	closeOnce sync.Once
@@ -206,16 +207,45 @@ func (m *SNIMuxListener) SetRemoteTargets(targets map[string]string) {
 	m.remotes.Store(&cp)
 }
 
+// SetRemoteZones atomically updates the zone-root -> host:port map (for example
+// "clarks-mac-studio.tunneler" -> "100.101.168.60:15443") used as a fallback
+// when an incoming SNI is a strict subdomain of a paired peer's zone. This
+// ensures freshly added or unregistered peer routes reach the peer's proxy
+// immediately without waiting for periodic route sync.
+func (m *SNIMuxListener) SetRemoteZones(zones map[string]string) {
+	cp := make(map[string]string, len(zones))
+	for k, v := range zones {
+		zone := strings.Trim(strings.ToLower(strings.TrimSpace(k)), ".")
+		if zone != "" && strings.TrimSpace(v) != "" {
+			cp[zone] = strings.TrimSpace(v)
+		}
+	}
+	m.remoteZones.Store(&cp)
+}
+
 func (m *SNIMuxListener) lookupRemote(sni string) (string, bool) {
 	if sni == "" {
 		return "", false
 	}
-	tbl := m.remotes.Load()
-	if tbl == nil {
-		return "", false
+	if tbl := m.remotes.Load(); tbl != nil {
+		if target, ok := (*tbl)[sni]; ok {
+			return target, true
+		}
 	}
-	target, ok := (*tbl)[sni]
-	return target, ok
+	if ztbl := m.remoteZones.Load(); ztbl != nil && len(*ztbl) > 0 {
+		bestLen := 0
+		bestTarget := ""
+		for zone, target := range *ztbl {
+			if len(sni) > len(zone)+1 && strings.HasSuffix(sni, "."+zone) && len(zone) > bestLen {
+				bestLen = len(zone)
+				bestTarget = target
+			}
+		}
+		if bestTarget != "" {
+			return bestTarget, true
+		}
+	}
+	return "", false
 }
 
 func (m *SNIMuxListener) acceptLoop() {

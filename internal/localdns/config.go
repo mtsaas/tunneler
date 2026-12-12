@@ -38,6 +38,8 @@ const (
 	DefaultWindowsListenAddr = "127.53.0.1:53"
 
 	// DefaultTTL is the DNS record TTL (seconds) for positive answers.
+	// Kept short because lookups hit the local loopback responder (~µs) and
+	// routes/peers may come and go dynamically.
 	DefaultTTL = 2
 
 	// NegativeTTL is the SOA negative caching TTL (seconds) for NXDOMAIN/NODATA.

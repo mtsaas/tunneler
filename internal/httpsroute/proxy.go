@@ -2,7 +2,6 @@ package httpsroute
 
 import (
 	"crypto/tls"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,9 +21,13 @@ type routeEntry struct {
 }
 
 type routeSnapshot struct {
-	byHost    map[string]*routeEntry
-	peersOnly bool
-	allowIPs  map[netip.Addr]struct{}
+	byHost        map[string]*routeEntry
+	peersOnly     bool
+	allowIPs      map[netip.Addr]struct{}
+	peerLabel     string
+	domain        string
+	publicPort    int
+	displayRoutes []errorPageRoute
 }
 
 // Proxy is a hot-reloadable stdlib HTTPS reverse proxy handler backed by an
@@ -46,7 +49,20 @@ func NewProxy(log *slog.Logger) *Proxy {
 
 // UpdateRoutes atomically swaps the active reverse proxy route table.
 func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly bool, allowedIPs []netip.Addr) {
+	prev := p.snap.Load()
+	prevStatus := make(map[string]string)
+	publicPort := DefaultHTTPSPort
+	if prev != nil {
+		if prev.publicPort > 0 {
+			publicPort = prev.publicPort
+		}
+		for _, dr := range prev.displayRoutes {
+			prevStatus[strings.ToLower(dr.Host)] = dr.Status
+		}
+	}
+
 	table := make(map[string]*routeEntry, len(routes))
+	display := make([]errorPageRoute, 0, len(routes))
 	for _, r := range routes {
 		host := r.FullHost(peerLabel, domain)
 		if host == "" {
@@ -56,12 +72,23 @@ func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly
 		if err != nil || targetURL.Host == "" {
 			continue
 		}
-		rp := buildReverseProxy(r, targetURL, p.Log)
-		table[strings.ToLower(host)] = &routeEntry{
+		rp := buildReverseProxy(r, targetURL, peerLabel, p.Log)
+		lowerHost := strings.ToLower(host)
+		table[lowerHost] = &routeEntry{
 			route: r,
 			host:  host,
 			proxy: rp,
 		}
+		st := prevStatus[lowerHost]
+		if st == "" {
+			st = "up"
+		}
+		display = append(display, errorPageRoute{
+			Name:   r.Name,
+			Host:   host,
+			URL:    r.PublicURL(peerLabel, domain, publicPort),
+			Status: st,
+		})
 	}
 	allow := make(map[netip.Addr]struct{}, len(allowedIPs))
 	for _, ip := range allowedIPs {
@@ -70,10 +97,41 @@ func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly
 		}
 	}
 	p.snap.Store(&routeSnapshot{
-		byHost:    table,
-		peersOnly: peersOnly,
-		allowIPs:  allow,
+		byHost:        table,
+		peersOnly:     peersOnly,
+		allowIPs:      allow,
+		peerLabel:     peerLabel,
+		domain:        domain,
+		publicPort:    publicPort,
+		displayRoutes: display,
 	})
+}
+
+// UpdateDisplayRoutes refreshes the public-safe route listing (URLs and up/down
+// status) shown on the 404 error page without rebuilding reverse proxies.
+func (p *Proxy) UpdateDisplayRoutes(publicPort int, active []ActiveRoute) {
+	prev := p.snap.Load()
+	if prev == nil {
+		return
+	}
+	display := make([]errorPageRoute, 0, len(active))
+	for _, ar := range active {
+		if ar.Host == "" {
+			continue
+		}
+		display = append(display, errorPageRoute{
+			Name:   ar.Name,
+			Host:   ar.Host,
+			URL:    ar.URL,
+			Status: ar.Status,
+		})
+	}
+	next := *prev
+	if publicPort > 0 {
+		next.publicPort = publicPort
+	}
+	next.displayRoutes = display
+	p.snap.Store(&next)
 }
 
 // ServeHTTP dispatches incoming HTTPS requests by Host header to the matching
@@ -93,9 +151,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := normalizeRequestHost(r.Host)
 	entry, ok := snap.byHost[host]
 	if !ok {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = fmt.Fprintf(w, "tunneler: no HTTPS route configured for %q\nRun \"tunneler route list\" to inspect active routes.\n", host)
+		writeNotFoundPage(w, r, host, snap)
 		return
 	}
 	entry.proxy.ServeHTTP(w, r)
@@ -111,7 +167,7 @@ func TLSConfig(ca *LocalCA) *tls.Config {
 	}
 }
 
-func buildReverseProxy(route Route, targetURL *url.URL, log *slog.Logger) *httputil.ReverseProxy {
+func buildReverseProxy(route Route, targetURL *url.URL, peerLabel string, log *slog.Logger) *httputil.ReverseProxy {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	// Keep upstream connections on HTTP/1.1 so WebSocket upgrades ("Upgrade: websocket")
 	// work seamlessly while client-facing connections still negotiate HTTP/2 + HTTP/1.1.
@@ -139,9 +195,7 @@ func buildReverseProxy(route Route, targetURL *url.URL, log *slog.Logger) *httpu
 			if log != nil {
 				log.Debug("HTTPS route upstream error", "host", req.Host, "target", route.Target, "error", err)
 			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = fmt.Fprintf(w, "tunneler: upstream %s is unreachable (%v)\n", route.Target, err)
+			writeBadGatewayPage(w, req, route, peerLabel, err)
 		},
 	}
 	return rp
