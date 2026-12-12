@@ -97,6 +97,7 @@ type PeerInfoResponse struct {
 	MCPEnabled      bool   `json:"mcp_enabled"`
 	PortsEnabled    bool   `json:"ports_enabled"`
 	AzureEnabled    bool   `json:"azure_enabled,omitempty"`
+	RoutesEnabled   bool   `json:"routes_enabled,omitempty"`
 	InfoUnsupported bool   `json:"-"`
 }
 

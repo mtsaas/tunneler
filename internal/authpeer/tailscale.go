@@ -173,6 +173,22 @@ type TailscaleSelfInfo struct {
 	IPs             []netip.Addr
 }
 
+// TailscalePeerInfo holds Tailscale peer identity and IP metadata parsed from
+// `tailscale status --json`.
+type TailscalePeerInfo struct {
+	ShortName string
+	HostName  string
+	DNSName   string
+	IPs       []netip.Addr
+}
+
+// TailscaleNetworkStatus combines local node metadata and known Tailnet peers
+// returned by `tailscale status --json`.
+type TailscaleNetworkStatus struct {
+	Self  *TailscaleSelfInfo
+	Peers []TailscalePeerInfo
+}
+
 // TailscaleSelf queries the local Tailscale CLI for this node's Tailnet
 // MagicDNS name and IPs. It returns nil if Tailscale is unavailable.
 func TailscaleSelf() *TailscaleSelfInfo {
@@ -189,22 +205,92 @@ func TailscaleSelf() *TailscaleSelfInfo {
 	return parseTailscaleStatusJSON(out)
 }
 
+// GetTailscaleNetworkStatus queries the local Tailscale CLI for both the local
+// node and all Tailnet peers. It returns nil if Tailscale is unavailable.
+func GetTailscaleNetworkStatus(ctx context.Context) *TailscaleNetworkStatus {
+	bin := findTailscaleBinary()
+	if bin == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, bin, "status", "--json").Output()
+	if err != nil {
+		return nil
+	}
+	return parseTailscaleNetworkStatusJSON(out)
+}
+
 func parseTailscaleStatusJSON(data []byte) *TailscaleSelfInfo {
+	st := parseTailscaleNetworkStatusJSON(data)
+	if st == nil {
+		return nil
+	}
+	return st.Self
+}
+
+func parseTailscaleNetworkStatusJSON(data []byte) *TailscaleNetworkStatus {
+	type tsNode struct {
+		DNSName      string   `json:"DNSName"`
+		HostName     string   `json:"HostName"`
+		TailscaleIPs []string `json:"TailscaleIPs"`
+	}
 	var payload struct {
 		MagicDNSSuffix string `json:"MagicDNSSuffix"`
 		CurrentTailnet *struct {
 			MagicDNSSuffix  string `json:"MagicDNSSuffix"`
 			MagicDNSEnabled *bool  `json:"MagicDNSEnabled"`
 		} `json:"CurrentTailnet"`
-		Self *struct {
-			DNSName      string   `json:"DNSName"`
-			TailscaleIPs []string `json:"TailscaleIPs"`
-		} `json:"Self"`
-		TailscaleIPs []string `json:"TailscaleIPs"`
+		Self         *tsNode           `json:"Self"`
+		Peer         map[string]tsNode `json:"Peer"`
+		TailscaleIPs []string          `json:"TailscaleIPs"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return nil
 	}
+	suffix := strings.Trim(strings.TrimSpace(payload.MagicDNSSuffix), ".")
+	if suffix == "" && payload.CurrentTailnet != nil {
+		suffix = strings.Trim(strings.TrimSpace(payload.CurrentTailnet.MagicDNSSuffix), ".")
+	}
+
+	extractShort := func(dnsName string) string {
+		if dnsName == "" {
+			return ""
+		}
+		if suffix != "" && len(dnsName) > len(suffix)+1 &&
+			strings.EqualFold(dnsName[len(dnsName)-len(suffix)-1:], "."+suffix) {
+			return dnsName[:len(dnsName)-len(suffix)-1]
+		}
+		if i := strings.IndexByte(dnsName, '.'); i > 0 {
+			return dnsName[:i]
+		}
+		return dnsName
+	}
+
+	parseTSIPs := func(raw []string) []netip.Addr {
+		var v4, v6 []netip.Addr
+		for _, s := range raw {
+			addr, err := netip.ParseAddr(strings.TrimSpace(s))
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if !IsTailscaleIP(addr) {
+				continue
+			}
+			if addr.Is4() {
+				v4 = append(v4, addr)
+			} else {
+				v6 = append(v6, addr)
+			}
+		}
+		return append(v4, v6...)
+	}
+
+	var selfInfo *TailscaleSelfInfo
 	var dnsName string
 	rawIPs := payload.TailscaleIPs
 	if payload.Self != nil {
@@ -213,51 +299,44 @@ func parseTailscaleStatusJSON(data []byte) *TailscaleSelfInfo {
 			rawIPs = payload.Self.TailscaleIPs
 		}
 	}
-	suffix := strings.Trim(strings.TrimSpace(payload.MagicDNSSuffix), ".")
-	if suffix == "" && payload.CurrentTailnet != nil {
-		suffix = strings.Trim(strings.TrimSpace(payload.CurrentTailnet.MagicDNSSuffix), ".")
-	}
-	var shortName string
-	if dnsName != "" {
-		if suffix != "" && len(dnsName) > len(suffix)+1 &&
-			strings.EqualFold(dnsName[len(dnsName)-len(suffix)-1:], "."+suffix) {
-			shortName = dnsName[:len(dnsName)-len(suffix)-1]
-		} else if i := strings.IndexByte(dnsName, '.'); i > 0 {
-			shortName = dnsName[:i]
-		} else {
-			shortName = dnsName
+	shortName := extractShort(dnsName)
+	ips := parseTSIPs(rawIPs)
+	if shortName != "" || dnsName != "" || len(ips) > 0 {
+		magicDNS := dnsName != ""
+		if payload.CurrentTailnet != nil && payload.CurrentTailnet.MagicDNSEnabled != nil {
+			magicDNS = *payload.CurrentTailnet.MagicDNSEnabled
+		}
+		selfInfo = &TailscaleSelfInfo{
+			ShortName:       shortName,
+			DNSName:         dnsName,
+			MagicDNSSuffix:  suffix,
+			MagicDNSEnabled: magicDNS,
+			IPs:             ips,
 		}
 	}
-	var v4, v6 []netip.Addr
-	for _, s := range rawIPs {
-		addr, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil {
+
+	peers := make([]TailscalePeerInfo, 0, len(payload.Peer))
+	for _, p := range payload.Peer {
+		pDNS := strings.TrimSuffix(strings.TrimSpace(p.DNSName), ".")
+		pHost := strings.TrimSpace(p.HostName)
+		pIPs := parseTSIPs(p.TailscaleIPs)
+		if len(pIPs) == 0 && pDNS == "" && pHost == "" {
 			continue
 		}
-		addr = addr.Unmap()
-		if !IsTailscaleIP(addr) {
-			continue
-		}
-		if addr.Is4() {
-			v4 = append(v4, addr)
-		} else {
-			v6 = append(v6, addr)
-		}
+		peers = append(peers, TailscalePeerInfo{
+			ShortName: extractShort(pDNS),
+			HostName:  pHost,
+			DNSName:   pDNS,
+			IPs:       pIPs,
+		})
 	}
-	ips := append(v4, v6...)
-	if shortName == "" && dnsName == "" && len(ips) == 0 {
+
+	if selfInfo == nil && len(peers) == 0 {
 		return nil
 	}
-	magicDNS := dnsName != ""
-	if payload.CurrentTailnet != nil && payload.CurrentTailnet.MagicDNSEnabled != nil {
-		magicDNS = *payload.CurrentTailnet.MagicDNSEnabled
-	}
-	return &TailscaleSelfInfo{
-		ShortName:       shortName,
-		DNSName:         dnsName,
-		MagicDNSSuffix:  suffix,
-		MagicDNSEnabled: magicDNS,
-		IPs:             ips,
+	return &TailscaleNetworkStatus{
+		Self:  selfInfo,
+		Peers: peers,
 	}
 }
 

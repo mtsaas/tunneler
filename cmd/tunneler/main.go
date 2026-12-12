@@ -98,6 +98,8 @@ $ tunneler help agents`
 		azCmd(),
 		mcpCmd(),
 		portsCmd(),
+		dnsCmd(),
+		routeCmd(),
 		shareCmd(),
 		group(groupCore, "services", "List services you can reach", servicesListCmd()),
 		group(groupCore, "sessions", "List and revoke sessions", sessionsListCmd(), sessionsRevokeCmd()),
