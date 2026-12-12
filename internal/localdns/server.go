@@ -374,7 +374,7 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 		respHdr.RCode = dnsmessage.RCodeRefused
 		return packResponse(respHdr, q, nil, nil, hasEDNS, isTCP, maxUDP)
 	}
-	if match.Conflict || match.Error != "" {
+	if match.Conflict {
 		respHdr.RCode = dnsmessage.RCodeServerFailure
 		return packResponse(respHdr, q, nil, nil, hasEDNS, isTCP, maxUDP)
 	}
@@ -385,11 +385,14 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 	found := match.Found
 	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
 	overridden := false
-	if lh := s.loopbackHosts.Load(); lh != nil && len(*lh) > 0 {
-		if _, ok := (*lh)[key]; ok {
-			ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
-			found = true
-			overridden = true
+	allowLoopbackHost := match.Source != "rule" || strings.EqualFold(match.Peer, SelfPeerName)
+	if allowLoopbackHost {
+		if lh := s.loopbackHosts.Load(); lh != nil && len(*lh) > 0 {
+			if _, ok := (*lh)[key]; ok {
+				ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+				found = true
+				overridden = true
+			}
 		}
 	}
 	if !overridden && match.Source != "rule" {
@@ -397,8 +400,13 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 			if matchesLoopbackZoneSubdomain(key, *lz) {
 				ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
 				found = true
+				overridden = true
 			}
 		}
+	}
+	if !overridden && match.Error != "" {
+		respHdr.RCode = dnsmessage.RCodeServerFailure
+		return packResponse(respHdr, q, nil, nil, hasEDNS, isTCP, maxUDP)
 	}
 
 	if !found {
@@ -771,4 +779,3 @@ func matchesLoopbackZoneSubdomain(host string, zones map[string]struct{}) bool {
 	}
 	return false
 }
-

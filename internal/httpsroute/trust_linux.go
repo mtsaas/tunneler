@@ -3,6 +3,7 @@
 package httpsroute
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,14 +21,22 @@ func InspectForwarderActive(_ context.Context) (bool, bool, string) {
 	return false, false, ""
 }
 
-func linuxCADirAndCommand() (dir, ext, updateCmd string) {
+func linuxCADirAndCommand() (dir, ext, updateCmd, uninstallCmd string) {
 	if _, err := exec.LookPath("update-ca-certificates"); err == nil {
-		return "/usr/local/share/ca-certificates", ".crt", "update-ca-certificates"
+		return "/usr/local/share/ca-certificates", ".crt", "update-ca-certificates", "update-ca-certificates --fresh"
 	}
 	if _, err := exec.LookPath("update-ca-trust"); err == nil {
-		return "/etc/pki/ca-trust/source/anchors", ".pem", "update-ca-trust extract"
+		if info, statErr := os.Stat("/etc/ca-certificates/trust-source/anchors"); statErr == nil && info.IsDir() {
+			return "/etc/ca-certificates/trust-source/anchors", ".crt", "update-ca-trust extract", "update-ca-trust extract"
+		}
+		return "/etc/pki/ca-trust/source/anchors", ".pem", "update-ca-trust extract", "update-ca-trust extract"
 	}
-	return "/usr/local/share/ca-certificates", ".crt", "update-ca-certificates"
+	if _, err := exec.LookPath("trust"); err == nil {
+		if info, statErr := os.Stat("/etc/ca-certificates/trust-source/anchors"); statErr == nil && info.IsDir() {
+			return "/etc/ca-certificates/trust-source/anchors", ".crt", "trust extract-compat", "trust extract-compat"
+		}
+	}
+	return "/usr/local/share/ca-certificates", ".crt", "update-ca-certificates", "update-ca-certificates --fresh"
 }
 
 func linuxUnprivilegedPortStart() (int, bool) {
@@ -44,7 +53,7 @@ func linuxUnprivilegedPortStart() (int, bool) {
 
 // InspectSystemHTTPS inspects Linux CA trust anchor files and ip_unprivileged_port_start.
 func InspectSystemHTTPS(_ context.Context, certs []TrustCert, bundlePath string) SystemHTTPSStatus {
-	dir, ext, _ := linuxCADirAndCommand()
+	dir, ext, _, _ := linuxCADirAndCommand()
 	st := SystemHTTPSStatus{
 		Platform:      "linux",
 		Supported:     true,
@@ -75,7 +84,7 @@ func InspectSystemHTTPS(_ context.Context, certs []TrustCert, bundlePath string)
 
 // PlanSystemHTTPSInstall returns Linux commands and files for CA trust and port 443 sysctl.
 func PlanSystemHTTPSInstall(certs []TrustCert, _, _ string, setupPort443 bool) SystemHTTPSPlan {
-	dir, ext, updateCmd := linuxCADirAndCommand()
+	dir, ext, updateCmd, _ := linuxCADirAndCommand()
 	plan := SystemHTTPSPlan{
 		Platform:      "linux",
 		RequiresAdmin: os.Geteuid() != 0,
@@ -105,7 +114,7 @@ func PlanSystemHTTPSInstall(certs []TrustCert, _, _ string, setupPort443 bool) S
 
 // PlanSystemHTTPSUninstall returns Linux commands to remove tunneler CA files and sysctl drop-in.
 func PlanSystemHTTPSUninstall(certs []TrustCert) SystemHTTPSPlan {
-	dir, ext, updateCmd := linuxCADirAndCommand()
+	dir, ext, _, uninstallCmd := linuxCADirAndCommand()
 	plan := SystemHTTPSPlan{
 		Platform:      "linux",
 		RequiresAdmin: os.Geteuid() != 0,
@@ -115,21 +124,27 @@ func PlanSystemHTTPSUninstall(certs []TrustCert) SystemHTTPSPlan {
 		plan.Commands = append(plan.Commands, fmt.Sprintf("sudo rm -f %q", target))
 	}
 	if len(certs) > 0 {
-		plan.Commands = append(plan.Commands, "sudo "+updateCmd)
+		plan.Commands = append(plan.Commands, "sudo "+uninstallCmd)
 	}
 	plan.Commands = append(plan.Commands,
 		fmt.Sprintf("sudo rm -f %s", linuxSysctlPath),
 		"sudo sysctl -w net.ipv4.ip_unprivileged_port_start=1024",
+		"sudo sysctl --system",
 	)
 	return plan
 }
 
 // InstallSystemHTTPS installs tunneler CA certs and configures ip_unprivileged_port_start=443.
 func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, _, _, bundlePath string, setupPort443, interactive bool) (SystemHTTPSStatus, error) {
-	dir, ext, updateCmd := linuxCADirAndCommand()
+	dir, ext, updateCmd, _ := linuxCADirAndCommand()
 	installedAny := false
 	for _, c := range certs {
 		target := filepath.Join(dir, "tunneler-"+shortFP(c.Fingerprint)+ext)
+		if src, err := os.ReadFile(c.Path); err == nil {
+			if dst, err := os.ReadFile(target); err == nil && bytes.Equal(src, dst) {
+				continue
+			}
+		}
 		if err := runSudoLinux(ctx, interactive, "install", "-D", "-m", "0644", c.Path, target); err != nil {
 			return SystemHTTPSStatus{}, fmt.Errorf("install CA %s: %w", shortFP(c.Fingerprint), err)
 		}
@@ -165,7 +180,7 @@ func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, _, _, bundlePath
 
 // UninstallSystemHTTPS removes tunneler CA certs and the managed sysctl drop-in.
 func UninstallSystemHTTPS(ctx context.Context, certs []TrustCert, interactive bool) (int, bool, error) {
-	dir, ext, updateCmd := linuxCADirAndCommand()
+	dir, ext, _, uninstallCmd := linuxCADirAndCommand()
 	removedCerts := 0
 	for _, c := range certs {
 		target := filepath.Join(dir, "tunneler-"+shortFP(c.Fingerprint)+ext)
@@ -178,8 +193,10 @@ func UninstallSystemHTTPS(ctx context.Context, certs []TrustCert, interactive bo
 		removedCerts++
 	}
 	if removedCerts > 0 {
-		parts := strings.Fields(updateCmd)
-		_ = runSudoLinux(ctx, interactive, parts[0], parts[1:]...)
+		parts := strings.Fields(uninstallCmd)
+		if err := runSudoLinux(ctx, interactive, parts[0], parts[1:]...); err != nil {
+			return removedCerts, false, fmt.Errorf("refresh system CA store: %w", err)
+		}
 	}
 
 	removedSysctl := false
@@ -187,7 +204,8 @@ func UninstallSystemHTTPS(ctx context.Context, certs []TrustCert, interactive bo
 		if !strings.Contains(string(existing), ManagedMarker) {
 			return removedCerts, false, fmt.Errorf("%s is not managed by tunneler; refusing to delete it", linuxSysctlPath)
 		}
-		if err := runSudoLinux(ctx, interactive, "sh", "-c", `rm -f "$1" && sysctl -w net.ipv4.ip_unprivileged_port_start=1024`, "_", linuxSysctlPath); err != nil {
+		script := `rm -f "$1" && sysctl -w net.ipv4.ip_unprivileged_port_start=1024 >/dev/null && sysctl --system >/dev/null`
+		if err := runSudoLinux(ctx, interactive, "sh", "-c", script, "_", linuxSysctlPath); err != nil {
 			return removedCerts, false, err
 		}
 		removedSysctl = true

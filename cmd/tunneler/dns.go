@@ -191,8 +191,13 @@ $ tunneler dns setup --print`,
 				} else if prep.Plan.UnsupportedMsg != "" {
 					httpsWarning = prep.Plan.UnsupportedMsg
 				} else {
-					binPath, binErr := resolveServiceBinary("")
-					setupPort443 := binErr == nil
+					binPath := ""
+					setupPort443 := true
+					var binErr error
+					if runtime.GOOS == "darwin" {
+						binPath, binErr = resolveServiceBinary("")
+						setupPort443 = binErr == nil
+					}
 					if st, hErr := httpsroute.InstallSystemHTTPS(ctx, prep.Certs, binPath, httpsroute.DefaultFallbackListenAddr, prep.BundlePath, setupPort443, interactive()); hErr != nil {
 						httpsWarning = hErr.Error()
 					} else {

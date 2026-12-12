@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -252,6 +253,21 @@ $ tunneler route add slot2 5373 --on clarks-mac-studio`,
 	return cmd
 }
 
+func canRewriteRemotePort443(rt httpsroute.RuntimeState, daemonAlive bool, host string) bool {
+	if !daemonAlive || !rt.Running || !rt.HasLocal443 || strings.TrimSpace(host) == "" {
+		return false
+	}
+	dnsRT, dnsAlive := readLiveDNSState()
+	if !dnsAlive || !dnsRT.Running {
+		return false
+	}
+	dnsDomain := strings.TrimSpace(dnsRT.Domain)
+	if dnsDomain == "" {
+		dnsDomain = localdns.DefaultDomain
+	}
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), "."+strings.ToLower(dnsDomain))
+}
+
 func runRemoteRouteAdd(ctx context.Context, onPeer, rawName, target string, preserveHost *bool, insecureUpstream bool) error {
 	tp, peerCfg, err := resolvePeerClientConfig(ctx, onPeer)
 	if err != nil {
@@ -268,7 +284,7 @@ func runRemoteRouteAdd(ctx context.Context, onPeer, rawName, target string, pres
 	}
 	touchPeerRouteSyncTrigger()
 	if statePath, sErr := routesStatePath(); sErr == nil {
-		if rt, alive := readRoutesDaemonState(statePath); alive && rt.Running && rt.PublicPort == httpsroute.DefaultHTTPSPort && resp.Route.Host != "" {
+		if rt, alive := readRoutesDaemonState(statePath); canRewriteRemotePort443(rt, alive, resp.Route.Host) {
 			resp.Route.URL = "https://" + resp.Route.Host
 		}
 	}
@@ -373,7 +389,7 @@ $ tunneler route list -o json`,
 				Error      string                   `json:"error,omitempty"`
 			}
 
-			var remoteGroups []remoteGroup
+			remoteGroups := []remoteGroup{}
 			if !localOnly {
 				peers, idCert, idKey, idErr := loadAllPairedPeerConfigs(ctx)
 				if strings.TrimSpace(peerFilter) != "" {
@@ -421,11 +437,9 @@ $ tunneler route list -o json`,
 							remoteGroups[idx].PublicPort = resp.PublicPort
 							if resp.Routes != nil {
 								routesCopy := append([]httpsroute.ActiveRoute(nil), resp.Routes...)
-								if daemonAlive && rt.Running && rt.PublicPort == httpsroute.DefaultHTTPSPort {
-									for j := range routesCopy {
-										if routesCopy[j].Host != "" {
-											routesCopy[j].URL = "https://" + routesCopy[j].Host
-										}
+								for j := range routesCopy {
+									if canRewriteRemotePort443(rt, daemonAlive, routesCopy[j].Host) {
+										routesCopy[j].URL = "https://" + routesCopy[j].Host
 									}
 								}
 								remoteGroups[idx].Routes = routesCopy
@@ -580,19 +594,18 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 			if err != nil {
 				return err
 			}
-			cfg, localRemoved, err := httpsroute.NewConfigStore(cfgPath).RemoveRoutes(ctx, cleanedArgs, removeAll, peerLabel, domain)
-			if err != nil {
-				return err
-			}
-			if len(localRemoved) > 0 {
-				statePath, _ := routesStatePath()
-				_, _ = waitForRoutesDaemonRevision(ctx, statePath, cfg.Revision, daemonSyncWaitTimeout)
-			}
+			store := httpsroute.NewConfigStore(cfgPath)
 
 			if removeAll {
+				cfg, localRemoved, err := store.RemoveRoutes(ctx, nil, true, peerLabel, domain)
+				if err != nil {
+					return err
+				}
 				if len(localRemoved) == 0 {
 					return errors.New("no local HTTPS routes found (pass --on <peer> to remove routes on a paired peer)")
 				}
+				statePath, _ := routesStatePath()
+				_, _ = waitForRoutesDaemonRevision(ctx, statePath, cfg.Revision, daemonSyncWaitTimeout)
 				names := make([]string, 0, len(localRemoved))
 				for _, r := range localRemoved {
 					names = append(names, r.Name)
@@ -605,45 +618,60 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 				return nil
 			}
 
-			// Determine which requested keys were not satisfied locally, then check paired peers.
-			localMatchedKeys := make(map[string]struct{}, len(localRemoved)*2)
-			for _, r := range localRemoved {
-				localMatchedKeys[strings.ToLower(r.Name)] = struct{}{}
+			// Plan all local and remote removals before mutating anything.
+			existingCfg, err := store.Load(ctx)
+			if err != nil {
+				return err
+			}
+			localKeys := make(map[string]struct{}, len(existingCfg.Routes)*2)
+			for _, r := range existingCfg.Routes {
+				localKeys[strings.ToLower(r.Name)] = struct{}{}
 				if h := r.FullHost(peerLabel, domain); h != "" {
-					localMatchedKeys[strings.ToLower(h)] = struct{}{}
+					localKeys[strings.ToLower(h)] = struct{}{}
 				}
 			}
-			var unmatched []string
+
+			var localArgs []string
+			var unmatchedLocal []string
 			for _, k := range cleanedArgs {
-				if _, ok := localMatchedKeys[k]; ok {
-					continue
-				}
-				if norm, nErr := httpsroute.NormalizeRouteName(k, peerLabel, domain); nErr == nil {
-					if _, ok := localMatchedKeys[strings.ToLower(norm)]; ok {
-						continue
+				matchedLocal := false
+				if _, ok := localKeys[k]; ok {
+					matchedLocal = true
+				} else if norm, nErr := httpsroute.NormalizeRouteName(k, peerLabel, domain); nErr == nil {
+					if _, ok := localKeys[strings.ToLower(norm)]; ok {
+						matchedLocal = true
 					}
 				}
-				unmatched = append(unmatched, k)
+				if matchedLocal {
+					localArgs = append(localArgs, k)
+				} else {
+					unmatchedLocal = append(unmatchedLocal, k)
+				}
 			}
 
-			type remoteRemoval struct {
-				Peer    string             `json:"peer"`
-				Removed []httpsroute.Route `json:"removed"`
+			type peerListing struct {
+				item peerWithConfig
+				resp *httpsroute.PeerRoutesResponse
+				err  error
 			}
-			var remoteRemovals []remoteRemoval
+			var listings []peerListing
+			toRemoveByPeer := make(map[int][]string)
+			var offlinePeers []string
+			var stillUnmatched []string
 
-			if len(unmatched) > 0 {
+			if len(unmatchedLocal) > 0 {
 				peers, _, _, idErr := loadAllPairedPeerConfigs(ctx)
-				if idErr == nil && len(peers) > 0 {
-					type peerListing struct {
-						item peerWithConfig
-						resp *httpsroute.PeerRoutesResponse
+				if idErr != nil {
+					for _, p := range peers {
+						offlinePeers = append(offlinePeers, p.peer.Name)
 					}
-					listings := make([]peerListing, len(peers))
+				} else if len(peers) > 0 {
+					listings = make([]peerListing, len(peers))
 					var wg sync.WaitGroup
 					for i, item := range peers {
 						listings[i].item = item
 						if item.cfg.Address == "" {
+							listings[i].err = errors.New("no stored Tailscale address")
 							continue
 						}
 						wg.Add(1)
@@ -651,20 +679,28 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 							defer wg.Done()
 							qCtx, cancel := context.WithTimeout(ctx, peerRouteQueryTimeout)
 							defer cancel()
-							if resp, qErr := httpsroute.ListPeerRoutes(qCtx, p.cfg); qErr == nil {
-								listings[idx].resp = resp
+							resp, qErr := httpsroute.ListPeerRoutes(qCtx, p.cfg)
+							if qErr != nil {
+								listings[idx].err = qErr
+								return
 							}
+							listings[idx].resp = resp
 						}(i, item)
 					}
 					wg.Wait()
+
+					for _, l := range listings {
+						if l.err != nil {
+							offlinePeers = append(offlinePeers, l.item.peer.Name)
+						}
+					}
 
 					type matchedPeerRoute struct {
 						idx       int
 						routeName string
 						peerLabel string
 					}
-					toRemoveByPeer := make(map[int][]string)
-					for _, key := range unmatched {
+					for _, key := range unmatchedLocal {
 						var hostMatches []matchedPeerRoute
 						var nameMatches []matchedPeerRoute
 						for i, l := range listings {
@@ -686,8 +722,10 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 							}
 						}
 						matches := hostMatches
+						matchedByShortName := false
 						if len(matches) == 0 {
 							matches = nameMatches
+							matchedByShortName = len(nameMatches) > 0
 						}
 						if len(matches) > 1 {
 							peerNames := make([]string, 0, len(matches))
@@ -697,41 +735,81 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 							return fmt.Errorf("route %q exists on multiple paired peers (%s); specify --on <peer> or pass the full URL", key, strings.Join(peerNames, ", "))
 						}
 						if len(matches) == 1 {
+							if matchedByShortName && len(offlinePeers) > 0 {
+								return fmt.Errorf("route %q matched %s, but paired peer(s) %s could not be reached to confirm uniqueness; specify --on %s or pass the full URL",
+									key, matches[0].peerLabel, strings.Join(offlinePeers, ", "), matches[0].peerLabel)
+							}
 							m := matches[0]
 							if !slices.Contains(toRemoveByPeer[m.idx], m.routeName) {
 								toRemoveByPeer[m.idx] = append(toRemoveByPeer[m.idx], m.routeName)
 							}
+						} else {
+							stillUnmatched = append(stillUnmatched, key)
 						}
 					}
+				} else {
+					stillUnmatched = append(stillUnmatched, unmatchedLocal...)
+				}
+			}
 
-					peerIdxs := make([]int, 0, len(toRemoveByPeer))
-					for idx := range toRemoveByPeer {
-						peerIdxs = append(peerIdxs, idx)
+			if len(localArgs) == 0 && len(toRemoveByPeer) == 0 {
+				if len(offlinePeers) > 0 {
+					return fmt.Errorf("no matching HTTPS route found locally or on online peers (unreachable peers: %s)", strings.Join(offlinePeers, ", "))
+				}
+				return errors.New("no matching HTTPS route found")
+			}
+
+			// All targets validated — apply local and remote mutations.
+			var cfg httpsroute.Config
+			localRemoved := []httpsroute.Route{}
+			if len(localArgs) > 0 {
+				var removed []httpsroute.Route
+				cfg, removed, err = store.RemoveRoutes(ctx, localArgs, false, peerLabel, domain)
+				if err != nil {
+					return err
+				}
+				if removed != nil {
+					localRemoved = removed
+				}
+				if len(localRemoved) > 0 {
+					statePath, _ := routesStatePath()
+					_, _ = waitForRoutesDaemonRevision(ctx, statePath, cfg.Revision, daemonSyncWaitTimeout)
+				}
+			}
+
+			type remoteRemoval struct {
+				Peer    string             `json:"peer"`
+				Removed []httpsroute.Route `json:"removed"`
+			}
+			var remoteRemovals []remoteRemoval
+			if len(toRemoveByPeer) > 0 {
+				peerIdxs := make([]int, 0, len(toRemoveByPeer))
+				for idx := range toRemoveByPeer {
+					peerIdxs = append(peerIdxs, idx)
+				}
+				slices.Sort(peerIdxs)
+
+				for _, idx := range peerIdxs {
+					l := listings[idx]
+					resp, rErr := httpsroute.RemovePeerRoutes(ctx, l.item.cfg, httpsroute.RemoveRouteRequest{
+						Names: toRemoveByPeer[idx],
+					})
+					if rErr != nil {
+						return rErr
 					}
-					slices.Sort(peerIdxs)
-
-					for _, idx := range peerIdxs {
-						l := listings[idx]
-						resp, rErr := httpsroute.RemovePeerRoutes(ctx, l.item.cfg, httpsroute.RemoveRouteRequest{
-							Names: toRemoveByPeer[idx],
+					if len(resp.Removed) > 0 {
+						pDisplay := l.item.peer.Name
+						if resp.Hostname != "" {
+							pDisplay = resp.Hostname
+						}
+						remoteRemovals = append(remoteRemovals, remoteRemoval{
+							Peer:    pDisplay,
+							Removed: resp.Removed,
 						})
-						if rErr != nil {
-							return rErr
-						}
-						if len(resp.Removed) > 0 {
-							pDisplay := l.item.peer.Name
-							if resp.Hostname != "" {
-								pDisplay = resp.Hostname
-							}
-							remoteRemovals = append(remoteRemovals, remoteRemoval{
-								Peer:    pDisplay,
-								Removed: resp.Removed,
-							})
-						}
 					}
-					if len(remoteRemovals) > 0 {
-						touchPeerRouteSyncTrigger()
-					}
+				}
+				if len(remoteRemovals) > 0 {
+					touchPeerRouteSyncTrigger()
 				}
 			}
 
@@ -746,12 +824,18 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 				for _, r := range rr.Removed {
 					names = append(names, r.Name)
 				}
-				result(map[string]any{
+				msg := fmt.Sprintf("Removed %d HTTPS route(s) on %s: %s", len(rr.Removed), printable(rr.Peer), printable(strings.Join(names, ", ")))
+				payload := map[string]any{
 					"event":   "route_removed",
 					"remote":  true,
 					"peer":    rr.Peer,
 					"removed": rr.Removed,
-				}, fmt.Sprintf("Removed %d HTTPS route(s) on %s: %s", len(rr.Removed), printable(rr.Peer), printable(strings.Join(names, ", "))))
+				}
+				if len(stillUnmatched) > 0 {
+					payload["unmatched"] = stillUnmatched
+					msg += fmt.Sprintf("\nnote: no matching route found for: %s", printable(strings.Join(stillUnmatched, ", ")))
+				}
+				result(payload, msg)
 				return nil
 			}
 
@@ -770,6 +854,9 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 				}
 				lines = append(lines, fmt.Sprintf("Removed %d HTTPS route(s) on %s: %s", len(rr.Removed), printable(rr.Peer), printable(strings.Join(names, ", "))))
 			}
+			if len(stillUnmatched) > 0 {
+				lines = append(lines, fmt.Sprintf("note: no matching route found for: %s", printable(strings.Join(stillUnmatched, ", "))))
+			}
 			payload := map[string]any{
 				"event":    "route_removed",
 				"removed":  localRemoved,
@@ -777,6 +864,9 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 			}
 			if len(remoteRemovals) > 0 {
 				payload["remote_removed"] = remoteRemovals
+			}
+			if len(stillUnmatched) > 0 {
+				payload["unmatched"] = stillUnmatched
 			}
 			result(payload, strings.Join(lines, "\n"))
 			return nil
@@ -869,8 +959,8 @@ func prepareRouteSetup(ctx context.Context, opts routeSetupOpts) (*routeSetupOut
 		return nil, err
 	}
 
-	var syncedPeers []string
-	var peerWarnings []string
+	syncedPeers := []string{}
+	peerWarnings := []string{}
 	if !opts.noPeers {
 		peers, _, _, idErr := loadAllPairedPeerConfigs(ctx)
 		if idErr == nil {
@@ -896,9 +986,12 @@ func prepareRouteSetup(ctx context.Context, opts routeSetupOpts) (*routeSetupOut
 
 	bundlePath, _ := httpsroute.WriteCABundle(tlsDir, ca.RootCertPEM())
 	certs := collectTrustCerts(ca, tlsDir)
+	if certs == nil {
+		certs = []httpsroute.TrustCert{}
+	}
 
 	binPath := ""
-	if !opts.noPort443 {
+	if !opts.noPort443 && (runtime.GOOS == "darwin" || strings.TrimSpace(opts.binaryFlag) != "") {
 		if resolved, err := resolveServiceBinary(opts.binaryFlag); err == nil {
 			binPath = resolved
 		} else if opts.binaryFlag != "" {
@@ -956,7 +1049,7 @@ func runRouteSetup(ctx context.Context, opts routeSetupOpts) error {
 	}
 
 	binPath := ""
-	if !opts.noPort443 {
+	if !opts.noPort443 && (runtime.GOOS == "darwin" || strings.TrimSpace(opts.binaryFlag) != "") {
 		binPath, err = resolveServiceBinary(opts.binaryFlag)
 		if err != nil {
 			return err
@@ -1122,23 +1215,30 @@ $ tunneler route status -o json`,
 			if _, err := os.Stat(bundlePath); err == nil {
 				fmt.Fprintf(&b, "  CA bundle:    %s\n", printable(bundlePath))
 			}
-			if sysSt.Port443Ready {
+			if sysSt.Port443Ready && daemonAlive && rt.Running && rt.ForwarderActive && !rt.HasLocal443 {
+				fmt.Fprintf(&b, "  Port 443:     forwarder running, but 127.0.0.1:443 is not reaching tunneler (restart with \"sudo launchctl kickstart -k system/%s\")\n", httpsroute.DarwinForwarderLabel)
+			} else if sysSt.Port443Ready {
 				fmt.Fprintf(&b, "  Port 443:     ready (%s)\n", printable(sysSt.Port443Detail))
 			} else {
 				fmt.Fprintf(&b, "  Port 443:     not configured (%s; run \"tunneler route setup\")\n", printable(sysSt.Port443Detail))
 			}
 			fmt.Fprintf(&b, "  Local routes: %d", len(cfg.Routes))
 
+			listenAddrs := rt.ListenAddrs
+			if listenAddrs == nil {
+				listenAddrs = []string{}
+			}
 			result(map[string]any{
-				"running":      daemonAlive && rt.Running,
-				"daemon_pid":   rt.DaemonPID,
-				"listen_addrs": rt.ListenAddrs,
-				"public_port":  rt.PublicPort,
-				"peer_label":   peerLabel,
-				"domain":       domain,
-				"routes_count": len(cfg.Routes),
-				"error":        rt.Error,
-				"system":       sysSt,
+				"running":       daemonAlive && rt.Running,
+				"daemon_pid":    rt.DaemonPID,
+				"listen_addrs":  listenAddrs,
+				"public_port":   rt.PublicPort,
+				"has_local_443": rt.HasLocal443,
+				"peer_label":    peerLabel,
+				"domain":        domain,
+				"routes_count":  len(cfg.Routes),
+				"error":         rt.Error,
+				"system":        sysSt,
 			}, b.String())
 			return nil
 		},
@@ -1195,9 +1295,13 @@ func collectTrustCerts(ca *httpsroute.LocalCA, tlsDir string) []httpsroute.Trust
 		Path:        ca.RootCertPath(),
 		Local:       true,
 	}}
+	now := time.Now()
 	peers, _ := httpsroute.ListPeerCAs(tlsDir)
 	for _, p := range peers {
 		if strings.EqualFold(p.Fingerprint, ca.Fingerprint()) {
+			continue
+		}
+		if _, err := httpsroute.ValidatePeerCACert(p.CertPEM, ca.Domain(), now); err != nil {
 			continue
 		}
 		certs = append(certs, httpsroute.TrustCert{

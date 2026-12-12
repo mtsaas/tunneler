@@ -1310,6 +1310,10 @@ func serveStatusCmd() *cobra.Command {
 				b.WriteString(strings.TrimRight(tbl.String(), "\n"))
 			}
 
+			routeListen := routeRT.ListenAddrs
+			if routeListen == nil {
+				routeListen = []string{}
+			}
 			result(map[string]any{
 				"version":         localVersion,
 				"service":         st,
@@ -1331,7 +1335,7 @@ func serveStatusCmd() *cobra.Command {
 				"routes": map[string]any{
 					"running":     routeDaemonAlive && routeRT.Running,
 					"public_port": routeRT.PublicPort,
-					"listen":      routeRT.ListenAddrs,
+					"listen":      routeListen,
 					"count":       len(routeCfg.Routes),
 					"error":       routeRT.Error,
 				},

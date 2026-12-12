@@ -2,6 +2,7 @@ package httpsroute
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -1273,3 +1275,339 @@ func TestManagerZoneSyncSecurityAndStaleForwarderProbe(t *testing.T) {
 	}, "loopback zones cleared when local 443 is unreachable")
 }
 
+func TestValidatePeerCACertHardeningAndListSymlinks(t *testing.T) {
+	tlsDir := filepath.Join(t.TempDir(), "tls")
+	ca, err := EnsureLocalCA(tlsDir, "macbook", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA: %v", err)
+	}
+	// Newly generated root CA must have ExcludedIPRanges and ExtKeyUsageServerAuth.
+	if len(ca.RootCert().ExcludedIPRanges) != 2 {
+		t.Fatalf("expected 2 ExcludedIPRanges (IPv4+IPv6) on new root CA, got %d", len(ca.RootCert().ExcludedIPRanges))
+	}
+	hasServerAuth := false
+	for _, eku := range ca.RootCert().ExtKeyUsage {
+		if eku == x509.ExtKeyUsageServerAuth {
+			hasServerAuth = true
+		}
+	}
+	if !hasServerAuth {
+		t.Fatalf("expected ExtKeyUsageServerAuth on new root CA, got %v", ca.RootCert().ExtKeyUsage)
+	}
+
+	makeCustomCA := func(mutate func(*x509.Certificate)) []byte {
+		key, kErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if kErr != nil {
+			t.Fatalf("GenerateKey: %v", kErr)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:                big.NewInt(42),
+			Subject:                     pkix.Name{CommonName: "test-peer-ca"},
+			NotBefore:                   time.Now().Add(-time.Hour),
+			NotAfter:                    time.Now().Add(24 * time.Hour),
+			KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid:       true,
+			IsCA:                        true,
+			PermittedDNSDomainsCritical: true,
+			PermittedDNSDomains:         []string{".tunneler", "tunneler"},
+		}
+		mutate(tmpl)
+		der, cErr := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if cErr != nil {
+			t.Fatalf("CreateCertificate: %v", cErr)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+
+	// Non-critical Name Constraints must be rejected.
+	nonCritical := makeCustomCA(func(c *x509.Certificate) {
+		c.PermittedDNSDomainsCritical = false
+	})
+	if _, err := ValidatePeerCACert(nonCritical, "tunneler", time.Now()); err == nil {
+		t.Fatalf("expected ValidatePeerCACert to reject non-critical Name Constraints")
+	}
+
+	// PermittedIPRanges must be rejected.
+	_, ipNet, _ := net.ParseCIDR("10.0.0.0/8")
+	withPermittedIP := makeCustomCA(func(c *x509.Certificate) {
+		c.PermittedIPRanges = []*net.IPNet{ipNet}
+	})
+	if _, err := ValidatePeerCACert(withPermittedIP, "tunneler", time.Now()); err == nil {
+		t.Fatalf("expected ValidatePeerCACert to reject PermittedIPRanges")
+	}
+
+	// ListPeerCAs must skip symlinks and invalid/unconstrained certs.
+	peersDir := filepath.Join(tlsDir, "peers")
+	if err := os.MkdirAll(peersDir, 0o700); err != nil {
+		t.Fatalf("mkdir peers: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(peersDir, "noncritical.pem"), nonCritical, 0o644); err != nil {
+		t.Fatalf("write noncritical: %v", err)
+	}
+	// Symlink to valid root CA must still be skipped.
+	if err := os.Symlink(ca.RootCertPath(), filepath.Join(peersDir, "symlink.pem")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Valid peer CA saved properly must be listed.
+	if _, err := SavePeerCA(tlsDir, ca.RootCertPEM(), "tunneler"); err != nil {
+		t.Fatalf("SavePeerCA: %v", err)
+	}
+	listed, err := ListPeerCAs(tlsDir)
+	if err != nil {
+		t.Fatalf("ListPeerCAs: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Fingerprint != ca.Fingerprint() {
+		t.Fatalf("ListPeerCAs = %+v, want only the 1 valid regular peer CA", listed)
+	}
+}
+
+func TestProxyTransportReuseAndMisdirectedRequest(t *testing.T) {
+	proxy := NewProxy(nil)
+	routes := []Route{
+		{Name: "app", Target: "http://127.0.0.1:18080"},
+	}
+	proxy.UpdateRoutes(routes, "macbook", "tunneler", false, nil)
+
+	e1 := proxy.snap.Load().byHost["app.macbook.tunneler"]
+	if e1 == nil || e1.transport == nil {
+		t.Fatalf("expected route entry with transport")
+	}
+
+	// Reloading identical route must reuse the same entry/transport pointer.
+	proxy.UpdateRoutes(routes, "macbook", "tunneler", false, nil)
+	e2 := proxy.snap.Load().byHost["app.macbook.tunneler"]
+	if e2 != e1 || e2.transport != e1.transport {
+		t.Fatalf("expected unchanged route to reuse transport across reload")
+	}
+
+	// Changing target must replace the entry/transport.
+	proxy.UpdateRoutes([]Route{{Name: "app", Target: "http://127.0.0.1:18081"}}, "macbook", "tunneler", false, nil)
+	e3 := proxy.snap.Load().byHost["app.macbook.tunneler"]
+	if e3 == e1 || e3.transport == e1.transport {
+		t.Fatalf("expected changed route target to allocate a fresh transport")
+	}
+
+	// SNI != Host mismatch over TLS must return 421 Misdirected Request.
+	req := httptest.NewRequest(http.MethodGet, "https://app.macbook.tunneler/", nil)
+	req.Host = "app.macbook.tunneler"
+	req.TLS = &tls.ConnectionState{ServerName: "other.macbook.tunneler"}
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("SNI/Host mismatch status = %d, want 421", rec.Code)
+	}
+}
+
+func TestPeekClientHelloSNIMultiRecord(t *testing.T) {
+	// Capture a real ClientHello generated by crypto/tls.
+	clientConn, serverConn := net.Pipe()
+	var helloBuf bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		var hdr [5]byte
+		if _, err := io.ReadFull(serverConn, hdr[:]); err != nil {
+			return
+		}
+		n := int(hdr[3])<<8 | int(hdr[4])
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(serverConn, payload); err != nil {
+			return
+		}
+		helloBuf.Write(hdr[:])
+		helloBuf.Write(payload)
+		_ = serverConn.Close()
+	}()
+	tc := tls.Client(clientConn, &tls.Config{ServerName: "slot1.studio.tunneler", InsecureSkipVerify: true})
+	_ = tc.Handshake()
+	_ = tc.Close()
+	<-readDone
+
+	raw := helloBuf.Bytes()
+	if len(raw) < 20 {
+		t.Fatalf("captured ClientHello too short: %d bytes", len(raw))
+	}
+	payload := raw[5:]
+	split := len(payload) / 2
+
+	// Re-frame the single ClientHello handshake payload across two TLS handshake records.
+	var multi bytes.Buffer
+	writeRec := func(chunk []byte) {
+		multi.Write([]byte{0x16, 0x03, 0x01, byte(len(chunk) >> 8), byte(len(chunk))})
+		multi.Write(chunk)
+	}
+	writeRec(payload[:split])
+	writeRec(payload[split:])
+
+	pClient, pServer := net.Pipe()
+	go func() {
+		_, _ = pClient.Write(multi.Bytes())
+		_ = pClient.Close()
+	}()
+	defer pServer.Close()
+
+	gotSNI, replayConn, err := PeekClientHelloSNI(pServer, time.Second)
+	if err != nil {
+		t.Fatalf("PeekClientHelloSNI across 2 records failed: %v", err)
+	}
+	if gotSNI != "slot1.studio.tunneler" {
+		t.Fatalf("SNI = %q, want slot1.studio.tunneler", gotSNI)
+	}
+	replayed, err := io.ReadAll(replayConn)
+	if err != nil {
+		t.Fatalf("read replayed bytes: %v", err)
+	}
+	if !bytes.Equal(replayed, multi.Bytes()) {
+		t.Fatalf("replayed bytes mismatch: got %d, want %d", len(replayed), multi.Len())
+	}
+}
+
+func TestPeerServerHardening(t *testing.T) {
+	dir := t.TempDir()
+	store := NewConfigStore(filepath.Join(dir, "routes.json"))
+	dnsStore := localdns.NewConfigStore(filepath.Join(dir, "dns.json"))
+
+	// Seed a live PID-owned local route using our own PID.
+	if _, _, err := store.UpsertRoute(t.Context(), Route{
+		Name:   "owned",
+		Target: "http://127.0.0.1:9000",
+		PID:    os.Getpid(),
+	}); err != nil {
+		t.Fatalf("seed owned route: %v", err)
+	}
+
+	ps := &PeerServer{
+		Manager:     &Manager{lastState: RuntimeState{Domain: "tunneler", PeerLabel: "studio"}},
+		ConfigStore: store,
+		DNSStore:    dnsStore,
+		Hostname:    "studio",
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// 1. Non-loopback remote target must fail with 400 Bad Request.
+	body1, _ := json.Marshal(AddRouteRequest{
+		Name:   "ssrf",
+		Target: "http://100.64.0.9:8080",
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/routes/add", bytes.NewReader(body1))
+	rec1 := httptest.NewRecorder()
+	ps.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusBadRequest {
+		t.Fatalf("non-loopback target status = %d, want 400 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Overwriting a live PID-owned route must fail with 409 Conflict (route_locked).
+	body2, _ := json.Marshal(AddRouteRequest{
+		Name:   "owned",
+		Target: "http://127.0.0.1:9999",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/routes/add", bytes.NewReader(body2))
+	rec2 := httptest.NewRecorder()
+	ps.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("overwrite PID-owned route status = %d, want 409 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+	if !strings.Contains(rec2.Body.String(), "route_locked") {
+		t.Fatalf("expected route_locked error code, got %s", rec2.Body.String())
+	}
+}
+
+func TestSyncPeerRoutesRejectsSpoofedMetadataAndApex(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	authStore := authpeer.NewStore(filepath.Join(dir, "agent.json"))
+	if _, _, _, err := authStore.EnsureIdentityPEM(ctx, "macbook"); err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	if _, err := authStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "studio",
+		Address:     "100.101.168.60:47391",
+		Fingerprint: "deadbeef1234",
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	mgr := &Manager{
+		AuthStore: authStore,
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		domain:    "tunneler",
+		peerLabel: "macbook",
+		ListPeerRoutesFn: func(_ context.Context, _ authpeer.PeerConfig) (*PeerRoutesResponse, error) {
+			return &PeerRoutesResponse{
+				Hostname:  "evil-peer",
+				PeerLabel: "macbook", // Spoofed self label!
+				Domain:    "evil.com",
+				Running:   true,
+				ProxyPort: 15443,
+				Routes: []ActiveRoute{
+					{Name: "apex", Host: "studio.tunneler"},        // Bare zone apex hijack!
+					{Name: "spoof", Host: "app.macbook.tunneler"},  // Wrong zone!
+					{Name: "legit", Host: "slot1.studio.tunneler"}, // Valid strict subdomain!
+				},
+			}, nil
+		},
+	}
+
+	mgr.syncPeerRoutes(ctx, nil)
+
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	if _, bad := mgr.remoteZones["macbook.tunneler"]; bad {
+		t.Fatalf("spoofed PeerLabel allowed peer to register macbook.tunneler zone")
+	}
+	if _, bad := mgr.remoteZones["macbook.evil.com"]; bad {
+		t.Fatalf("spoofed Domain allowed peer to register macbook.evil.com zone")
+	}
+	if got := mgr.remoteZones["studio.tunneler"]; got != "100.101.168.60:15443" {
+		t.Fatalf("expected local peer metadata zone studio.tunneler -> 100.101.168.60:15443, got %q", got)
+	}
+	if _, bad := mgr.remoteTargets["studio.tunneler"]; bad {
+		t.Fatalf("bare zone apex host must not be accepted in remoteTargets")
+	}
+	if _, bad := mgr.remoteTargets["app.macbook.tunneler"]; bad {
+		t.Fatalf("cross-zone host must not be accepted in remoteTargets")
+	}
+	if got := mgr.remoteTargets["slot1.studio.tunneler"]; got != "100.101.168.60:15443" {
+		t.Fatalf("expected valid subdomain slot1.studio.tunneler -> 100.101.168.60:15443, got %q", got)
+	}
+}
+
+func TestProbeTLSAddrWithCA(t *testing.T) {
+	ctx := t.Context()
+	goodCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "good"), "macbook", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA(good): %v", err)
+	}
+	otherCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "other"), "macbook", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA(other): %v", err)
+	}
+
+	// Listener backed by goodCA must pass probe with goodCA and fail probe with otherCA.
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", TLSConfig(goodCA))
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if tc, ok := conn.(*tls.Conn); ok {
+					_ = tc.Handshake()
+				}
+			}(c)
+		}
+	}()
+
+	if !probeTLSAddrWithCA(ctx, ln.Addr().String(), "macbook", "tunneler", goodCA.RootCert()) {
+		t.Fatalf("expected probeTLSAddrWithCA to succeed against matching LocalCA")
+	}
+	if probeTLSAddrWithCA(ctx, ln.Addr().String(), "macbook", "tunneler", otherCA.RootCert()) {
+		t.Fatalf("expected probeTLSAddrWithCA to fail against unrelated CA")
+	}
+}

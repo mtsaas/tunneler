@@ -4,20 +4,54 @@ package httpsroute
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
+	"time"
+
+	"golang.org/x/sys/windows"
 )
 
-func lockFile(_ context.Context, path string) (*os.File, error) {
+func lockFile(ctx context.Context, path string) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		var ol windows.Overlapped
+		err := windows.LockFileEx(
+			windows.Handle(f.Fd()),
+			windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+			0, 1, 0, &ol,
+		)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			_ = f.Close()
+			return nil, err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func unlockFile(f *os.File) {
 	if f != nil {
+		var ol windows.Overlapped
+		_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
 		_ = f.Close()
 	}
 }
@@ -27,16 +61,11 @@ func ProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	const processQueryLimitedInformation = 0x1000
-	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return false
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 	}
-	defer syscall.CloseHandle(h)
-	var exitCode uint32
-	if err := syscall.GetExitCodeProcess(h, &exitCode); err != nil {
-		return true
-	}
-	const stillActive = 259
-	return exitCode == stillActive
+	defer windows.CloseHandle(h)
+	event, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && event == uint32(windows.WAIT_TIMEOUT)
 }

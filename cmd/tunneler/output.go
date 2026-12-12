@@ -16,6 +16,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/mtsaas/tunneler/internal/api"
+	"github.com/mtsaas/tunneler/internal/authpeer"
 )
 
 // outputJSON is set by --output json. Every command then writes its result
@@ -81,6 +82,7 @@ func (e *peerError) Unwrap() error { return e.err }
 // classify returns the stable code and exit status for an error.
 func classify(err error) (code string, status int) {
 	var apiErr *api.Error
+	var agentErr *authpeer.AgentError
 	var exit *exec.ExitError
 	var pe *peerError
 	switch {
@@ -141,6 +143,30 @@ func classify(err error) (code string, status int) {
 		case http.StatusServiceUnavailable, http.StatusBadGateway:
 			return "service_unavailable", exitUnavailable
 		}
+	case errors.As(err, &agentErr):
+		code := agentErr.Code
+		if code == "" {
+			code = "peer_error"
+		}
+		switch agentErr.Code {
+		case "bad_request":
+			return code, exitUsage
+		case "route_locked", "routes_unavailable":
+			return code, exitUnavailable
+		case "forbidden", "not_found":
+			return code, exitDenied
+		}
+		switch agentErr.Status {
+		case http.StatusBadRequest:
+			return code, exitUsage
+		case http.StatusUnauthorized:
+			return code, exitNotLoggedIn
+		case http.StatusForbidden, http.StatusNotFound:
+			return code, exitDenied
+		case http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
+			return code, exitUnavailable
+		}
+		return code, exitFailure
 	}
 	return "error", exitFailure
 }

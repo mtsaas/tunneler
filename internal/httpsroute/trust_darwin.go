@@ -97,7 +97,7 @@ func PlanSystemHTTPSInstall(certs []TrustCert, binaryPath, targetAddr string, se
 	}
 	for _, c := range certs {
 		plan.Commands = append(plan.Commands,
-			fmt.Sprintf("sudo security add-trusted-cert -d -r trustRoot -k %s %q", macOSSystemKeychain, c.Path),
+			fmt.Sprintf("sudo security add-trusted-cert -d -r trustRoot -p ssl -k %s %q", macOSSystemKeychain, c.Path),
 		)
 	}
 	return plan
@@ -163,13 +163,17 @@ func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, binaryPath, targ
 	var trustWarning string
 	if len(untrusted) > 0 {
 		if isSSHOrHeadlessFn() {
-			trustWarning = `skipped macOS System Keychain CA trust over SSH (macOS requires a local GUI session to approve trust settings). Port 443 is ready; browsers on other Macs only need "tunneler route setup" locally, or run "tunneler route setup" on this Mac's desktop for local trust.`
+			if setupPort443 {
+				trustWarning = `skipped macOS System Keychain CA trust over SSH (macOS requires a local GUI session to approve trust settings). Port 443 is ready; browsers on other Macs only need "tunneler route setup" locally, or run "tunneler route setup" on this Mac's desktop for local trust.`
+			} else {
+				trustWarning = `skipped macOS System Keychain CA trust over SSH (macOS requires a local GUI session to approve trust settings). Run "tunneler route setup" on this Mac's desktop for local trust.`
+			}
 		} else {
 			for _, c := range untrusted {
 				if interactive {
 					fmt.Fprintf(os.Stderr, "Trusting %s (%s) in macOS System Keychain (approve the macOS prompt if shown)...\n", c.CommonName, shortFP(c.Fingerprint))
 				}
-				if err := runSudo(ctx, interactive, "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", macOSSystemKeychain, c.Path); err != nil {
+				if err := runSudo(ctx, interactive, "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", macOSSystemKeychain, c.Path); err != nil {
 					return SystemHTTPSStatus{}, fmt.Errorf("trust CA %s: %w", shortFP(c.Fingerprint), err)
 				}
 			}

@@ -15,9 +15,11 @@ import (
 )
 
 type routeEntry struct {
-	route Route
-	host  string
-	proxy *httputil.ReverseProxy
+	route     Route
+	host      string
+	peerLabel string
+	transport *http.Transport
+	proxy     *httputil.ReverseProxy
 }
 
 type routeSnapshot struct {
@@ -47,7 +49,9 @@ func NewProxy(log *slog.Logger) *Proxy {
 	return p
 }
 
-// UpdateRoutes atomically swaps the active reverse proxy route table.
+// UpdateRoutes atomically swaps the active reverse proxy route table, reusing
+// existing transports for unchanged routes and closing idle connections on
+// replaced or removed routes.
 func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly bool, allowedIPs []netip.Addr) {
 	prev := p.snap.Load()
 	prevStatus := make(map[string]string)
@@ -62,6 +66,7 @@ func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly
 	}
 
 	table := make(map[string]*routeEntry, len(routes))
+	reused := make(map[*routeEntry]struct{})
 	display := make([]errorPageRoute, 0, len(routes))
 	for _, r := range routes {
 		host := r.FullHost(peerLabel, domain)
@@ -72,13 +77,29 @@ func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly
 		if err != nil || targetURL.Host == "" {
 			continue
 		}
-		rp := buildReverseProxy(r, targetURL, peerLabel, p.Log)
 		lowerHost := strings.ToLower(host)
-		table[lowerHost] = &routeEntry{
-			route: r,
-			host:  host,
-			proxy: rp,
+		var entry *routeEntry
+		if prev != nil {
+			if existing, ok := prev.byHost[lowerHost]; ok &&
+				existing.route.Target == r.Target &&
+				existing.route.ShouldPreserveHost() == r.ShouldPreserveHost() &&
+				existing.route.InsecureUpstream == r.InsecureUpstream &&
+				existing.peerLabel == peerLabel {
+				entry = existing
+				reused[existing] = struct{}{}
+			}
 		}
+		if entry == nil {
+			rp, tr := buildReverseProxy(r, targetURL, peerLabel, p.Log)
+			entry = &routeEntry{
+				route:     r,
+				host:      host,
+				peerLabel: peerLabel,
+				transport: tr,
+				proxy:     rp,
+			}
+		}
+		table[lowerHost] = entry
 		st := prevStatus[lowerHost]
 		if st == "" {
 			st = "up"
@@ -105,6 +126,13 @@ func (p *Proxy) UpdateRoutes(routes []Route, peerLabel, domain string, peersOnly
 		publicPort:    publicPort,
 		displayRoutes: display,
 	})
+	if prev != nil {
+		for _, old := range prev.byHost {
+			if _, kept := reused[old]; !kept && old.transport != nil {
+				old.transport.CloseIdleConnections()
+			}
+		}
+	}
 }
 
 // UpdateDisplayRoutes refreshes the public-safe route listing (URLs and up/down
@@ -149,6 +177,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	host := normalizeRequestHost(r.Host)
+	if r.TLS != nil && r.TLS.ServerName != "" && normalizeRequestHost(r.TLS.ServerName) != host {
+		http.Error(w, "tunneler: TLS SNI does not match Host header", http.StatusMisdirectedRequest)
+		return
+	}
 	entry, ok := snap.byHost[host]
 	if !ok {
 		writeNotFoundPage(w, r, host, snap)
@@ -167,7 +199,7 @@ func TLSConfig(ca *LocalCA) *tls.Config {
 	}
 }
 
-func buildReverseProxy(route Route, targetURL *url.URL, peerLabel string, log *slog.Logger) *httputil.ReverseProxy {
+func buildReverseProxy(route Route, targetURL *url.URL, peerLabel string, log *slog.Logger) (*httputil.ReverseProxy, *http.Transport) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	// Keep upstream connections on HTTP/1.1 so WebSocket upgrades ("Upgrade: websocket")
 	// work seamlessly while client-facing connections still negotiate HTTP/2 + HTTP/1.1.
@@ -198,7 +230,7 @@ func buildReverseProxy(route Route, targetURL *url.URL, peerLabel string, log *s
 			writeBadGatewayPage(w, req, route, peerLabel, err)
 		},
 	}
-	return rp
+	return rp, tr
 }
 
 func normalizeRequestHost(raw string) string {

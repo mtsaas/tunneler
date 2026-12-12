@@ -17,7 +17,9 @@ import (
 const (
 	sniPeekTimeout       = 5 * time.Second
 	maxTLSRecordBytes    = 16384
+	maxTLSHandshakeBytes = 64 << 10
 	tlsRecordHeaderBytes = 5
+	maxConcurrentSNIPeek = 256
 )
 
 // prefixedConn replays buffered bytes before reading from the underlying Conn.
@@ -27,16 +29,30 @@ type prefixedConn struct {
 }
 
 func (c *prefixedConn) Read(p []byte) (int, error) {
-	if c.prefix != nil && c.prefix.Len() > 0 {
-		return c.prefix.Read(p)
+	if c.prefix != nil {
+		if c.prefix.Len() > 0 {
+			n, err := c.prefix.Read(p)
+			if c.prefix.Len() == 0 {
+				c.prefix = nil
+			}
+			return n, err
+		}
+		c.prefix = nil
 	}
 	return c.Conn.Read(p)
 }
 
-// PeekClientHelloSNI reads the initial TLS ClientHello record from conn,
-// extracts the lowercased SNI hostname (if present), and returns a replayConn
-// that replays all consumed bytes verbatim so TLS handshakes or raw TCP
-// passthrough work transparently.
+func (c *prefixedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// PeekClientHelloSNI reads the initial TLS ClientHello (including across
+// multiple TLS Handshake records up to 64 KiB), extracts the lowercased SNI
+// hostname (if present), and returns a replayConn that replays all consumed
+// bytes verbatim so TLS handshakes or raw TCP passthrough work transparently.
 func PeekClientHelloSNI(conn net.Conn, timeout time.Duration) (string, net.Conn, error) {
 	if timeout <= 0 {
 		timeout = sniPeekTimeout
@@ -44,31 +60,65 @@ func PeekClientHelloSNI(conn net.Conn, timeout time.Duration) (string, net.Conn,
 	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
-	var hdr [tlsRecordHeaderBytes]byte
-	n, err := io.ReadFull(conn, hdr[:])
-	if err != nil {
-		return "", &prefixedConn{Conn: conn, prefix: bytes.NewReader(hdr[:n])}, err
-	}
-	// 0x16 = Handshake, 0x03 = SSL3/TLS1.x record layer.
-	if hdr[0] != 0x16 || hdr[1] != 0x03 {
-		return "", &prefixedConn{Conn: conn, prefix: bytes.NewReader(hdr[:])}, nil
-	}
-	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recLen <= 0 || recLen > maxTLSRecordBytes {
-		return "", &prefixedConn{Conn: conn, prefix: bytes.NewReader(hdr[:])}, nil
+	var rawBuf []byte
+	var hsBuf []byte
+	expectedHS := -1
+
+	for len(hsBuf) < maxTLSHandshakeBytes {
+		var hdr [tlsRecordHeaderBytes]byte
+		n, err := io.ReadFull(conn, hdr[:])
+		rawBuf = append(rawBuf, hdr[:n]...)
+		if err != nil {
+			replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(rawBuf)}
+			if len(hsBuf) > 0 {
+				if sni := parseClientHelloSNI(hsBuf); sni != "" {
+					return sni, replay, nil
+				}
+			}
+			return "", replay, err
+		}
+		// 0x16 = Handshake, 0x03 = SSL3/TLS1.x record layer.
+		if hdr[0] != 0x16 || hdr[1] != 0x03 {
+			replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(rawBuf)}
+			if len(hsBuf) > 0 {
+				return parseClientHelloSNI(hsBuf), replay, nil
+			}
+			return "", replay, nil
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if recLen <= 0 || recLen > maxTLSRecordBytes || len(hsBuf)+recLen > maxTLSHandshakeBytes {
+			replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(rawBuf)}
+			if len(hsBuf) > 0 {
+				return parseClientHelloSNI(hsBuf), replay, nil
+			}
+			return "", replay, nil
+		}
+
+		payload := make([]byte, recLen)
+		readN, err := io.ReadFull(conn, payload)
+		rawBuf = append(rawBuf, payload[:readN]...)
+		hsBuf = append(hsBuf, payload[:readN]...)
+		if err != nil {
+			replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(rawBuf)}
+			if sni := parseClientHelloSNI(hsBuf); sni != "" {
+				return sni, replay, nil
+			}
+			return "", replay, err
+		}
+
+		if expectedHS < 0 && len(hsBuf) >= 4 {
+			if hsBuf[0] != 0x01 { // not ClientHello
+				break
+			}
+			expectedHS = 4 + (int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3]))
+		}
+		if expectedHS > 0 && len(hsBuf) >= expectedHS {
+			break
+		}
 	}
 
-	buf := make([]byte, tlsRecordHeaderBytes+recLen)
-	copy(buf[:tlsRecordHeaderBytes], hdr[:])
-	readN, err := io.ReadFull(conn, buf[tlsRecordHeaderBytes:])
-	consumed := buf[:tlsRecordHeaderBytes+readN]
-	replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(consumed)}
-	if err != nil {
-		return "", replay, err
-	}
-
-	sni := parseClientHelloSNI(buf[tlsRecordHeaderBytes:])
-	return sni, replay, nil
+	replay := &prefixedConn{Conn: conn, prefix: bytes.NewReader(rawBuf)}
+	return parseClientHelloSNI(hsBuf), replay, nil
 }
 
 // parseClientHelloSNI parses the SNI hostname from a TLS Handshake record body.
@@ -169,7 +219,10 @@ type SNIMuxListener struct {
 	log         *slog.Logger
 	remotes     atomic.Pointer[map[string]string]
 	remoteZones atomic.Pointer[map[string]string]
+	peekSem     chan struct{}
 
+	mu        sync.Mutex
+	closed    bool
 	localCh   chan net.Conn
 	closeOnce sync.Once
 	closedCh  chan struct{}
@@ -186,6 +239,7 @@ func NewSNIMuxListener(parentCtx context.Context, base net.Listener, initialRemo
 		ctx:      ctx,
 		cancel:   cancel,
 		log:      log,
+		peekSem:  make(chan struct{}, maxConcurrentSNIPeek),
 		localCh:  make(chan net.Conn, 64),
 		closedCh: make(chan struct{}),
 	}
@@ -250,22 +304,45 @@ func (m *SNIMuxListener) lookupRemote(sni string) (string, bool) {
 
 func (m *SNIMuxListener) acceptLoop() {
 	defer m.closeInternal()
+	var backoff time.Duration
 	for {
 		conn, err := m.base.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || m.ctx.Err() != nil {
 				return
 			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-m.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
-		go m.dispatch(conn)
+		backoff = 0
+		select {
+		case m.peekSem <- struct{}{}:
+			go m.dispatch(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
 func (m *SNIMuxListener) dispatch(conn net.Conn) {
+	stopCancel := context.AfterFunc(m.ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+	})
 	sni, replay, err := PeekClientHelloSNI(conn, sniPeekTimeout)
+	stopCancel()
+	<-m.peekSem
 	if err != nil {
-		// Hand off to local TLS stack (or close if mux closed) so normal error handling applies.
 		if sni == "" {
 			_ = replay.Close()
 			return
@@ -278,6 +355,20 @@ func (m *SNIMuxListener) dispatch(conn net.Conn) {
 		spliceTCP(m.ctx, replay, target, m.log)
 		return
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = replay.Close()
+		return
+	}
+	select {
+	case m.localCh <- replay:
+		m.mu.Unlock()
+		return
+	default:
+	}
+	m.mu.Unlock()
+
 	select {
 	case m.localCh <- replay:
 	case <-m.closedCh:
@@ -297,7 +388,10 @@ func (m *SNIMuxListener) Accept() (net.Conn, error) {
 func (m *SNIMuxListener) closeInternal() {
 	m.closeOnce.Do(func() {
 		m.cancel()
+		m.mu.Lock()
+		m.closed = true
 		close(m.closedCh)
+		m.mu.Unlock()
 		_ = m.base.Close()
 		for {
 			select {

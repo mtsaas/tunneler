@@ -104,4 +104,28 @@ func TestDarwinSSHSkipsKeychainTrustAndInstallsForwarder(t *testing.T) {
 	if !strings.Contains(st.TrustWarning, "SSH") {
 		t.Fatalf("expected SSH TrustWarning, got %q", st.TrustWarning)
 	}
+	if !strings.Contains(st.TrustWarning, "Port 443 is ready") {
+		t.Fatalf("expected Port 443 note when setupPort443=true, got %q", st.TrustWarning)
+	}
+
+	// Verify plan scopes trust to SSL policy (-p ssl).
+	plan := PlanSystemHTTPSInstall(certs, "/usr/local/bin/tunneler", DefaultFallbackListenAddr, true)
+	foundSSL := false
+	for _, cmd := range plan.Commands {
+		if strings.Contains(cmd, "security add-trusted-cert") && strings.Contains(cmd, "-p ssl") {
+			foundSSL = true
+		}
+	}
+	if !foundSSL {
+		t.Fatalf("expected security add-trusted-cert -p ssl in plan commands: %v", plan.Commands)
+	}
+
+	// Over SSH with setupPort443=false, warning must NOT claim Port 443 is ready.
+	stNo443, err := InstallSystemHTTPS(context.Background(), certs, "", DefaultFallbackListenAddr, ca.BundlePath(), false, true)
+	if err != nil {
+		t.Fatalf("InstallSystemHTTPS(setupPort443=false) over SSH failed: %v", err)
+	}
+	if strings.Contains(stNo443.TrustWarning, "Port 443 is ready") {
+		t.Fatalf("SSH warning with setupPort443=false should not claim Port 443 is ready: %q", stNo443.TrustWarning)
+	}
 }

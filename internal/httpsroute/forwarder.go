@@ -128,6 +128,11 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 		opts.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	_, targetPort, err := net.SplitHostPort(strings.TrimSpace(opts.Target))
+	if err != nil {
+		return err
+	}
+
 	type activeListener struct {
 		ln net.Listener
 	}
@@ -149,9 +154,19 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 
 	reconcile := func() {
 		ips := opts.DiscoverIPs()
-		want := make(map[string]struct{}, len(ips))
+		want := make(map[string]string, len(ips))
 		for _, ip := range ips {
-			want[net.JoinHostPort(ip.String(), strconv.Itoa(opts.Port))] = struct{}{}
+			addr := net.JoinHostPort(ip.String(), strconv.Itoa(opts.Port))
+			// Loopback :443 forwards to opts.Target (127.0.0.1:15443, SNI-muxed for
+			// local browser passthrough to paired peers). Tailscale-IP :443 forwards
+			// to <tailscale-ip>:<targetPort> (direct TLS listener, no SNI mux),
+			// preventing remote hosts from using this machine as a transitive TLS
+			// relay or spoofing loopback under --peers-only.
+			if ip.Unmap().IsLoopback() {
+				want[addr] = opts.Target
+			} else {
+				want[addr] = net.JoinHostPort(ip.String(), targetPort)
+			}
 		}
 
 		mu.Lock()
@@ -163,7 +178,7 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 				opts.Log.Info("Stopped HTTPS port forwarder listener", "listen", addr)
 			}
 		}
-		for addr := range want {
+		for addr, fwdTarget := range want {
 			if _, exists := listeners[addr]; exists {
 				continue
 			}
@@ -178,17 +193,17 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 			}
 			delete(lastErrLog, addr)
 			listeners[addr] = &activeListener{ln: ln}
-			opts.Log.Info("HTTPS port forwarder listening", "listen", addr, "target", opts.Target)
+			opts.Log.Info("HTTPS port forwarder listening", "listen", addr, "target", fwdTarget)
 			wg.Add(1)
-			go func(l net.Listener, listenAddr string) {
+			go func(l net.Listener, listenAddr, target string) {
 				defer wg.Done()
-				serveForwardListener(ctx, l, opts.Target, opts.Log)
+				serveForwardListener(ctx, l, target, opts.Log)
 				mu.Lock()
 				if cur, ok := listeners[listenAddr]; ok && cur.ln == l {
 					delete(listeners, listenAddr)
 				}
 				mu.Unlock()
-			}(ln, addr)
+			}(ln, addr, fwdTarget)
 		}
 		mu.Unlock()
 	}
@@ -210,16 +225,34 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 }
 
 func serveForwardListener(ctx context.Context, ln net.Listener, target string, log *slog.Logger) {
+	var backoff time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
+		backoff = 0
 		go spliceTCP(ctx, conn, target, log)
 	}
+}
+
+type closeWriter interface {
+	CloseWrite() error
 }
 
 func spliceTCP(ctx context.Context, client net.Conn, target string, log *slog.Logger) {
@@ -237,22 +270,19 @@ func spliceTCP(ctx context.Context, client net.Conn, target string, log *slog.Lo
 	done := make(chan struct{}, 2)
 	copyHalf := func(dst, src net.Conn) {
 		_, _ = io.Copy(dst, src)
-		if tc, ok := dst.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := dst.(closeWriter); ok {
+			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}
 	go copyHalf(upstream, client)
 	go copyHalf(client, upstream)
 
-	select {
-	case <-done:
-		// Wait briefly for the reverse direction to drain cleanly.
+	for range 2 {
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
 		case <-ctx.Done():
+			return
 		}
-	case <-ctx.Done():
 	}
 }

@@ -10,11 +10,17 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
 // InspectForwarderActive returns false on Windows (Winsock binds port 443 directly).
 func InspectForwarderActive(_ context.Context) (bool, bool, string) {
 	return false, false, ""
+}
+
+func windowsIsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
 }
 
 // InspectSystemHTTPS inspects Windows Root certificate store trust for certs.
@@ -43,18 +49,24 @@ func InspectSystemHTTPS(ctx context.Context, certs []TrustCert, bundlePath strin
 
 // PlanSystemHTTPSInstall returns Windows certutil commands for trusting certs.
 func PlanSystemHTTPSInstall(certs []TrustCert, _, _ string, _ bool) SystemHTTPSPlan {
+	elevated := windowsIsElevated()
 	plan := SystemHTTPSPlan{
 		Platform:      "windows",
 		RequiresAdmin: false,
 	}
 	for _, c := range certs {
-		plan.Commands = append(plan.Commands, fmt.Sprintf(`certutil -user -addstore -f Root "%s"`, c.Path))
+		if elevated {
+			plan.Commands = append(plan.Commands, fmt.Sprintf(`certutil -addstore -f Root "%s"`, c.Path))
+		} else {
+			plan.Commands = append(plan.Commands, fmt.Sprintf(`certutil -user -addstore -f Root "%s"`, c.Path))
+		}
 	}
 	return plan
 }
 
 // PlanSystemHTTPSUninstall returns Windows certutil commands to remove tunneler CA certs.
 func PlanSystemHTTPSUninstall(certs []TrustCert) SystemHTTPSPlan {
+	elevated := windowsIsElevated()
 	plan := SystemHTTPSPlan{
 		Platform:      "windows",
 		RequiresAdmin: false,
@@ -62,16 +74,27 @@ func PlanSystemHTTPSUninstall(certs []TrustCert) SystemHTTPSPlan {
 	for _, c := range certs {
 		if thumb := certSHA1FromPath(c.Path); thumb != "" {
 			plan.Commands = append(plan.Commands, fmt.Sprintf(`certutil -user -delstore Root %s`, thumb))
+			if elevated {
+				plan.Commands = append(plan.Commands, fmt.Sprintf(`certutil -delstore Root %s`, thumb))
+			}
 		}
 	}
 	return plan
 }
 
 // InstallSystemHTTPS installs certs into the Windows CurrentUser Root store
-// (or LocalMachine Root if running elevated).
+// (or LocalMachine Root when running elevated so no interactive dialog blocks).
 func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, _, _, bundlePath string, _, _ bool) (SystemHTTPSStatus, error) {
+	elevated := windowsIsElevated()
 	for _, c := range certs {
-		out, err := exec.CommandContext(ctx, "certutil", "-user", "-addstore", "-f", "Root", c.Path).CombinedOutput()
+		if thumb := certSHA1FromPath(c.Path); thumb != "" && windowsCertTrusted(ctx, thumb) {
+			continue
+		}
+		args := []string{"-addstore", "-f", "Root", c.Path}
+		if !elevated {
+			args = append([]string{"-user"}, args...)
+		}
+		out, err := exec.CommandContext(ctx, "certutil", args...).CombinedOutput()
 		if err != nil {
 			return SystemHTTPSStatus{}, fmt.Errorf("certutil addstore failed for %s: %w (%s)", shortFP(c.Fingerprint), err, strings.TrimSpace(string(out)))
 		}
@@ -79,15 +102,31 @@ func InstallSystemHTTPS(ctx context.Context, certs []TrustCert, _, _, bundlePath
 	return InspectSystemHTTPS(ctx, certs, bundlePath), nil
 }
 
-// UninstallSystemHTTPS removes tunneler CA certs from the Windows CurrentUser Root store.
+// UninstallSystemHTTPS removes tunneler CA certs from the Windows Root store(s).
 func UninstallSystemHTTPS(ctx context.Context, certs []TrustCert, _ bool) (int, bool, error) {
+	elevated := windowsIsElevated()
 	removed := 0
 	for _, c := range certs {
 		thumb := certSHA1FromPath(c.Path)
 		if thumb == "" {
 			continue
 		}
-		if err := exec.CommandContext(ctx, "certutil", "-user", "-delstore", "Root", thumb).Run(); err == nil {
+		deleted := false
+		if windowsCertTrustedInStore(ctx, true, thumb) {
+			out, err := exec.CommandContext(ctx, "certutil", "-user", "-delstore", "Root", thumb).CombinedOutput()
+			if err != nil {
+				return removed, false, fmt.Errorf("certutil -user -delstore failed for %s: %w (%s)", shortFP(c.Fingerprint), err, strings.TrimSpace(string(out)))
+			}
+			deleted = true
+		}
+		if elevated && windowsCertTrustedInStore(ctx, false, thumb) {
+			out, err := exec.CommandContext(ctx, "certutil", "-delstore", "Root", thumb).CombinedOutput()
+			if err != nil {
+				return removed, false, fmt.Errorf("certutil -delstore failed for %s: %w (%s)", shortFP(c.Fingerprint), err, strings.TrimSpace(string(out)))
+			}
+			deleted = true
+		}
+		if deleted {
 			removed++
 		}
 	}
@@ -107,9 +146,17 @@ func certSHA1FromPath(path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func windowsCertTrustedInStore(ctx context.Context, userStore bool, sha1Hex string) bool {
+	args := []string{"-verifystore", "Root", sha1Hex}
+	if userStore {
+		args = append([]string{"-user"}, args...)
+	}
+	return exec.CommandContext(ctx, "certutil", args...).Run() == nil
+}
+
 func windowsCertTrusted(ctx context.Context, sha1Hex string) bool {
-	if err := exec.CommandContext(ctx, "certutil", "-user", "-verifystore", "Root", sha1Hex).Run(); err == nil {
+	if windowsCertTrustedInStore(ctx, true, sha1Hex) {
 		return true
 	}
-	return exec.CommandContext(ctx, "certutil", "-verifystore", "Root", sha1Hex).Run() == nil
+	return windowsCertTrustedInStore(ctx, false, sha1Hex)
 }

@@ -73,11 +73,10 @@ func (m *Manager) SetLoopbackHosts(hosts map[string]struct{}) {
 	}
 	m.mu.Lock()
 	m.loopbackHosts = cp
-	srv := m.srv
-	m.mu.Unlock()
-	if srv != nil {
-		srv.SetLoopbackHosts(cp)
+	if m.srv != nil {
+		m.srv.SetLoopbackHosts(cp)
 	}
+	m.mu.Unlock()
 }
 
 // SetLoopbackZones configures zone roots (such as "clarks-mac-studio.tunneler")
@@ -89,11 +88,10 @@ func (m *Manager) SetLoopbackZones(zones map[string]struct{}) {
 	}
 	m.mu.Lock()
 	m.loopbackZones = cp
-	srv := m.srv
-	m.mu.Unlock()
-	if srv != nil {
-		srv.SetLoopbackZones(cp)
+	if m.srv != nil {
+		m.srv.SetLoopbackZones(cp)
 	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) init() {
@@ -296,6 +294,10 @@ func (m *Manager) ensureListener(desiredListen string, tbl *Table, now time.Time
 	bound := newSrv.BoundAddr()
 	m.Log.Info("Local DNS responder listening", "listen", bound, "domain", tbl.Domain())
 	m.mu.Lock()
+	// Re-apply latest loopback sets under m.mu so concurrent SetLoopback*
+	// calls during Start() are never lost.
+	newSrv.SetLoopbackHosts(m.loopbackHosts)
+	newSrv.SetLoopbackZones(m.loopbackZones)
 	m.srv = newSrv
 	m.listenAddr = desiredListen
 	m.bindErr = ""

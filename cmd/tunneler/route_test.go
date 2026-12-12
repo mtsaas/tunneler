@@ -340,4 +340,90 @@ func TestRouteCLILocalAndRemotePeerLifecycle(t *testing.T) {
 	if strings.Contains(stdout, `"routes": null`) {
 		t.Fatalf("expected non-null empty routes array in JSON output:\n%s", stdout)
 	}
+
+	// Removing a mix of existing and nonexistent routes reports unmatched keys cleanly.
+	_, stderr, status = runCLIWithHome(t, "route", "add", "keep-check", "8090")
+	if status != 0 {
+		t.Fatalf("route add keep-check failed: %s", stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "route", "remove", "keep-check", "ghost-route")
+	if status != 0 {
+		t.Fatalf("route remove mixed failed (status=%d): stderr=%s", status, stderr)
+	}
+	if !strings.Contains(stdout, "note: no matching route found for: ghost-route") {
+		t.Fatalf("expected unmatched note in output, got:\n%s", stdout)
+	}
+
+	// Add an unreachable offline peer and verify short-name auto-delete refuses, while full URL succeeds.
+	if _, err := localAuth.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "offline-peer",
+		Hostname:    "offline-peer",
+		Address:     "127.0.0.1:1",
+		Fingerprint: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+	}); err != nil {
+		t.Fatalf("add offline peer: %v", err)
+	}
+	_, stderr, status = runCLIWithHome(t, "route", "add", "guard-test", backendPort, "--on", "mac-studio")
+	if status != 0 {
+		t.Fatalf("add guard-test on mac-studio failed: %s", stderr)
+	}
+	_, stderr, status = runCLIWithHome(t, "route", "remove", "guard-test")
+	if status == 0 || !strings.Contains(stderr, "offline-peer") {
+		t.Fatalf("expected short-name auto-delete to fail while offline-peer is unreachable; status=%d stderr=%s", status, stderr)
+	}
+	stdout, stderr, status = runCLIWithHome(t, "route", "remove", "https://guard-test.mac-studio.tunneler")
+	if status != 0 {
+		t.Fatalf("expected full-URL remove to succeed despite offline peer; status=%d stderr=%s", status, stderr)
+	}
+	if !strings.Contains(stdout, "guard-test") {
+		t.Fatalf("expected guard-test removed, got:\n%s", stdout)
+	}
+}
+
+func TestClassifyAgentError(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        *authpeer.AgentError
+		wantCode   string
+		wantStatus int
+	}{
+		{
+			name:       "bad_request",
+			err:        &authpeer.AgentError{Status: http.StatusBadRequest, Code: "bad_request", Message: "invalid"},
+			wantCode:   "bad_request",
+			wantStatus: exitUsage,
+		},
+		{
+			name:       "route_locked",
+			err:        &authpeer.AgentError{Status: http.StatusConflict, Code: "route_locked", Message: "owned by pid"},
+			wantCode:   "route_locked",
+			wantStatus: exitUnavailable,
+		},
+		{
+			name:       "routes_unavailable",
+			err:        &authpeer.AgentError{Status: http.StatusServiceUnavailable, Code: "routes_unavailable", Message: "disabled"},
+			wantCode:   "routes_unavailable",
+			wantStatus: exitUnavailable,
+		},
+		{
+			name:       "forbidden",
+			err:        &authpeer.AgentError{Status: http.StatusForbidden, Code: "forbidden", Message: "denied"},
+			wantCode:   "forbidden",
+			wantStatus: exitDenied,
+		},
+		{
+			name:       "status_fallback_not_found",
+			err:        &authpeer.AgentError{Status: http.StatusNotFound, Message: "missing"},
+			wantCode:   "peer_error",
+			wantStatus: exitDenied,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, status := classify(tc.err)
+			if code != tc.wantCode || status != tc.wantStatus {
+				t.Fatalf("classify(%+v) = (%q, %d), want (%q, %d)", tc.err, code, status, tc.wantCode, tc.wantStatus)
+			}
+		})
+	}
 }

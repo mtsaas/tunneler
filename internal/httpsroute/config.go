@@ -107,6 +107,7 @@ type RuntimeState struct {
 	PublicPort      int           `json:"public_port,omitempty"`
 	ProxyPort       int           `json:"proxy_port,omitempty"`
 	ForwarderActive bool          `json:"forwarder_active,omitempty"`
+	HasLocal443     bool          `json:"has_local_443,omitempty"`
 	Domain          string        `json:"domain,omitempty"`
 	PeerLabel       string        `json:"peer_label,omitempty"`
 	CAFingerprint   string        `json:"ca_fingerprint,omitempty"`

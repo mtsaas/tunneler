@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -171,6 +172,23 @@ func (s *PeerServer) handleAdd(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeRPCError(w, http.StatusBadRequest, authpeer.CodeBadRequest, err.Error())
 		return
+	}
+	if u, parseErr := url.Parse(target); parseErr != nil || !IsLoopbackHost(u.Hostname()) {
+		writeRPCError(w, http.StatusBadRequest, authpeer.CodeBadRequest, fmt.Sprintf("remote route target %q must use a loopback host (127.0.0.1, ::1, or localhost)", req.Target))
+		return
+	}
+
+	if existingCfg, loadErr := s.ConfigStore.Load(r.Context()); loadErr == nil {
+		aliveFn := s.Manager.ProcessAliveFn
+		if aliveFn == nil {
+			aliveFn = ProcessAlive
+		}
+		for _, existing := range existingCfg.Routes {
+			if strings.EqualFold(existing.Name, name) && existing.PID > 0 && aliveFn(existing.PID) {
+				writeRPCError(w, http.StatusConflict, "route_locked", fmt.Sprintf("route %q is owned by running process %d on this peer; stop that process or update it locally", name, existing.PID))
+				return
+			}
+		}
 	}
 
 	route := Route{

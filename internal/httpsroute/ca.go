@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,6 +261,13 @@ func (c *LocalCA) mintLeaf(host string, now time.Time) (*tls.Certificate, time.T
 	return tlsCert, notAfter, nil
 }
 
+func allIPRanges() []*net.IPNet {
+	return []*net.IPNet{
+		{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)},
+		{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+	}
+}
+
 func generateRootCA(peerLabel, domain string) (*x509.Certificate, []byte, *ecdsa.PrivateKey, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -279,11 +287,13 @@ func generateRootCA(peerLabel, domain string) (*x509.Certificate, []byte, *ecdsa
 		NotBefore:                   now.Add(-1 * time.Hour),
 		NotAfter:                    now.Add(caValidity),
 		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid:       true,
 		IsCA:                        true,
 		MaxPathLen:                  1,
 		PermittedDNSDomainsCritical: true,
 		PermittedDNSDomains:         []string{domain},
+		ExcludedIPRanges:            allIPRanges(),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -316,12 +326,14 @@ func generateIntermediateCA(root *x509.Certificate, rootKey *ecdsa.PrivateKey, p
 		NotBefore:                   now.Add(-1 * time.Hour),
 		NotAfter:                    now.Add(caValidity),
 		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid:       true,
 		IsCA:                        true,
 		MaxPathLen:                  0,
 		MaxPathLenZero:              true,
 		PermittedDNSDomainsCritical: true,
 		PermittedDNSDomains:         []string{domain},
+		ExcludedIPRanges:            allIPRanges(),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, root, &priv.PublicKey, rootKey)
 	if err != nil {
@@ -440,8 +452,11 @@ func ValidatePeerCACert(certPEM []byte, domain string, now time.Time) (*x509.Cer
 	if err := cert.CheckSignatureFrom(cert); err != nil {
 		return nil, fmt.Errorf("peer CA certificate self-signature invalid: %w", err)
 	}
-	if len(cert.PermittedDNSDomains) == 0 {
-		return nil, fmt.Errorf("peer CA has no X.509 Name Constraints (must be restricted to .%s)", dom)
+	if !cert.PermittedDNSDomainsCritical || len(cert.PermittedDNSDomains) == 0 {
+		return nil, fmt.Errorf("peer CA must have critical X.509 Name Constraints restricted to .%s", dom)
+	}
+	if len(cert.PermittedIPRanges) > 0 {
+		return nil, errors.New("peer CA permits IP address certificates; refusing to trust")
 	}
 	for _, permitted := range cert.PermittedDNSDomains {
 		p := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(permitted)), "."), ".")
@@ -480,6 +495,7 @@ func SavePeerCA(tlsDir string, certPEM []byte, domain string) (PeerCAInfo, error
 }
 
 // ListPeerCAs returns all stored peer CA certificates under <tlsDir>/peers/.
+// Non-regular files (such as symlinks) and invalid/unconstrained certs are skipped.
 func ListPeerCAs(tlsDir string) ([]PeerCAInfo, error) {
 	peersDir := filepath.Join(tlsDir, "peers")
 	entries, err := os.ReadDir(peersDir)
@@ -489,12 +505,17 @@ func ListPeerCAs(tlsDir string) ([]PeerCAInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	var out []PeerCAInfo
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".pem") {
 			continue
 		}
 		path := filepath.Join(peersDir, e.Name())
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -503,10 +524,16 @@ func ListPeerCAs(tlsDir string) ([]PeerCAInfo, error) {
 		if err != nil {
 			continue
 		}
-		dom := ""
-		if len(cert.PermittedDNSDomains) > 0 {
-			dom = cert.PermittedDNSDomains[0]
+		if !cert.IsCA || !cert.BasicConstraintsValid || !cert.PermittedDNSDomainsCritical || len(cert.PermittedDNSDomains) == 0 || len(cert.PermittedIPRanges) > 0 {
+			continue
 		}
+		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			continue
+		}
+		if err := cert.CheckSignatureFrom(cert); err != nil {
+			continue
+		}
+		dom := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cert.PermittedDNSDomains[0])), "."), ".")
 		out = append(out, PeerCAInfo{
 			Fingerprint: CertSHA256Hex(cert),
 			CommonName:  cert.Subject.CommonName,
