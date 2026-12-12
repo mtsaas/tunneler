@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -752,4 +753,232 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc strin
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestSNIMuxListenerZeroMITMPassthrough(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Independent CAs for local machine and remote peer.
+	localCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "local-tls"), "macbook", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA local: %v", err)
+	}
+	remoteCA, err := EnsureLocalCA(filepath.Join(t.TempDir(), "remote-tls"), "studio", "tunneler")
+	if err != nil {
+		t.Fatalf("EnsureLocalCA remote: %v", err)
+	}
+
+	// Remote peer HTTPS proxy (presents remoteCA's cert directly).
+	remoteLn, err := tls.Listen("tcp", "127.0.0.1:0", TLSConfig(remoteCA))
+	if err != nil {
+		t.Fatalf("remote tls.Listen: %v", err)
+	}
+	defer remoteLn.Close()
+	remoteSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "remote:%s", r.Host)
+		}),
+	}
+	go func() { _ = remoteSrv.Serve(remoteLn) }()
+	defer remoteSrv.Close()
+
+	// Local HTTPS listener wrapped in SNIMuxListener with remote passthrough rule.
+	rawLocalLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("local net.Listen: %v", err)
+	}
+	mux := NewSNIMuxListener(ctx, rawLocalLn, map[string]string{
+		"demo.studio.tunneler": remoteLn.Addr().String(),
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	localTLSLn := tls.NewListener(mux, TLSConfig(localCA))
+	defer localTLSLn.Close()
+	localSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "local:%s", r.Host)
+		}),
+	}
+	go func() { _ = localSrv.Serve(localTLSLn) }()
+	defer localSrv.Close()
+
+	makeClient := func(rootPEM []byte, serverName string) *http.Client {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(rootPEM) {
+			t.Fatalf("append root PEM")
+		}
+		return &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:    pool,
+					ServerName: serverName,
+				},
+				DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(dCtx, network, rawLocalLn.Addr().String())
+				},
+			},
+			Timeout: 3 * time.Second,
+		}
+	}
+
+	// 1. Remote SNI routed through local listener must present remoteCA (zero MITM!).
+	remoteClient := makeClient(remoteCA.RootCertPEM(), "demo.studio.tunneler")
+	resp, err := remoteClient.Get("https://demo.studio.tunneler/")
+	if err != nil {
+		t.Fatalf("GET remote via SNI passthrough failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "remote:demo.studio.tunneler" {
+		t.Fatalf("remote passthrough = %d %q, want 200 remote:demo.studio.tunneler", resp.StatusCode, string(body))
+	}
+
+	// 2. Local SNI must still terminate locally with localCA.
+	localClient := makeClient(localCA.RootCertPEM(), "app.macbook.tunneler")
+	resp2, err := localClient.Get("https://app.macbook.tunneler/")
+	if err != nil {
+		t.Fatalf("GET local route failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(body2) != "local:app.macbook.tunneler" {
+		t.Fatalf("local route = %d %q, want 200 local:app.macbook.tunneler", resp2.StatusCode, string(body2))
+	}
+
+	// 3. Clearing remote targets stops forwarding demo.studio.tunneler to remote.
+	mux.SetRemoteTargets(nil)
+	localClientForDemo := makeClient(localCA.RootCertPEM(), "demo.studio.tunneler")
+	resp3, err := localClientForDemo.Get("https://demo.studio.tunneler/")
+	if err != nil {
+		t.Fatalf("GET after clearing remote targets failed: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if string(body3) != "local:demo.studio.tunneler" {
+		t.Fatalf("after clear expected local termination, got %q", string(body3))
+	}
+}
+
+func TestManagerPeerSyncAndLoopbackHosts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	authStore := authpeer.NewStore(filepath.Join(dir, "agent.json"))
+	_, _, _, err := authStore.EnsureIdentityPEM(ctx, "macbook")
+	if err != nil {
+		t.Fatalf("EnsureIdentityPEM: %v", err)
+	}
+	if _, err := authStore.AddPeer(ctx, authpeer.TrustedPeer{
+		Name:        "studio",
+		Address:     "100.101.168.60:47391",
+		Fingerprint: "deadbeef1234",
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	listenAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	routeStore := NewConfigStore(filepath.Join(dir, "routes.json"))
+	if err := routeStore.saveUnlocked(Config{Listen: listenAddr}); err != nil {
+		t.Fatalf("seed routes: %v", err)
+	}
+	if _, _, err := routeStore.UpsertRoute(ctx, Route{Name: "localapp", Target: "http://127.0.0.1:8080"}); err != nil {
+		t.Fatalf("UpsertRoute: %v", err)
+	}
+	dnsStore := localdns.NewConfigStore(filepath.Join(dir, "dns.json"))
+
+	var remoteEnabled atomic.Bool
+	remoteEnabled.Store(true)
+
+	var cbMu sync.Mutex
+	var gotHosts map[string]struct{}
+
+	mgr := &Manager{
+		ConfigStore:        routeStore,
+		DNSStore:           dnsStore,
+		AuthStore:          authStore,
+		TLSDir:             filepath.Join(dir, "tls"),
+		StatePath:          filepath.Join(dir, "routes-state.json"),
+		SelfHostname:       "macbook",
+		Log:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		TailscaleStatus:    func(context.Context) *authpeer.TailscaleNetworkStatus { return nil },
+		DiscoverIPs:        func() []netip.Addr { return nil },
+		InspectFwd:         func(context.Context) (bool, bool, string) { return false, false, "" },
+		ProbeUpstreamFn:    func(context.Context, string) bool { return true },
+		ConfigPollInterval: 50 * time.Millisecond,
+		PeerSyncInterval:   60 * time.Millisecond,
+		ListPeerRoutesFn: func(_ context.Context, _ authpeer.PeerConfig) (*PeerRoutesResponse, error) {
+			var routes []ActiveRoute
+			if remoteEnabled.Load() {
+				routes = []ActiveRoute{{Name: "demo", Host: "demo.studio.tunneler"}}
+			}
+			return &PeerRoutesResponse{
+				Hostname:  "studio",
+				Running:   true,
+				ProxyPort: 15443,
+				Routes:    routes,
+			}, nil
+		},
+		OnLoopbackRoutesChanged: func(hosts map[string]struct{}) {
+			cbMu.Lock()
+			defer cbMu.Unlock()
+			gotHosts = make(map[string]struct{}, len(hosts))
+			for k := range hosts {
+				gotHosts[k] = struct{}{}
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = mgr.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-mgr.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("manager did not become ready")
+	}
+
+	// Simulate port 443 public port so publishLoopbackHosts includes local + synced peer routes.
+	mgr.mu.Lock()
+	mgr.publicPort = DefaultHTTPSPort
+	mgr.mu.Unlock()
+	mgr.refreshSNITargetsAndDNS()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		_, hasLocal := gotHosts["localapp.macbook.tunneler"]
+		_, hasRemote := gotHosts["demo.studio.tunneler"]
+		return hasLocal && hasRemote
+	}, "loopback hosts containing both local and remote routes")
+
+	// Verify SNI mux target points to peer Tailscale IP:15443.
+	mgr.mu.Lock()
+	target := mgr.remoteTargets["demo.studio.tunneler"]
+	mgr.mu.Unlock()
+	if target != "100.101.168.60:15443" {
+		t.Fatalf("remote target = %q, want 100.101.168.60:15443", target)
+	}
+
+	// Removing remote route clears it from loopback hosts.
+	remoteEnabled.Store(false)
+	waitUntil(t, 2*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		_, hasLocal := gotHosts["localapp.macbook.tunneler"]
+		_, hasRemote := gotHosts["demo.studio.tunneler"]
+		return hasLocal && !hasRemote
+	}, "remote route removed from loopback hosts")
 }

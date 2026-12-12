@@ -387,15 +387,20 @@ func runServe(ctx context.Context, opts serveOptions) (retErr error) {
 				dStore = localdns.NewConfigStore(dCfgPath)
 			}
 		}
+		rSyncTriggerPath, _ := routesPeerSyncTriggerPath()
 		routeCfgStore = httpsroute.NewConfigStore(rCfgPath)
 		routeMgr = &httpsroute.Manager{
-			ConfigStore:  routeCfgStore,
-			DNSStore:     dStore,
-			AuthStore:    store,
-			TLSDir:       rTLSDir,
-			StatePath:    rStatePath,
-			SelfHostname: addrInfo.DisplayHost,
-			Log:          log,
+			ConfigStore:         routeCfgStore,
+			DNSStore:            dStore,
+			AuthStore:           store,
+			TLSDir:              rTLSDir,
+			StatePath:           rStatePath,
+			PeerSyncTriggerPath: rSyncTriggerPath,
+			SelfHostname:        addrInfo.DisplayHost,
+			Log:                 log,
+		}
+		if dnsMgr != nil {
+			routeMgr.OnLoopbackRoutesChanged = dnsMgr.SetLoopbackHosts
 		}
 		routePeerSrv = &httpsroute.PeerServer{
 			Manager:     routeMgr,

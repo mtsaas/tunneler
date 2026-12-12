@@ -638,3 +638,69 @@ func TestServerHardening_BADVERS_LongDomain_TCPShutdown(t *testing.T) {
 		t.Fatalf("Server.Close took %v with idle TCP client (want < 1s)", elapsed)
 	}
 }
+
+func TestServerLoopbackHostsOverride(t *testing.T) {
+	peerV4 := netip.MustParseAddr("100.101.168.60")
+	peerV6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	tbl := BuildTable(t.Context(), BuildInput{
+		Domain: "tunneler",
+		Peers: []authpeer.TrustedPeer{
+			{Name: "clarks-mac-studio", Address: peerV4.String() + ":47391"},
+		},
+		Tailscale: &authpeer.TailscaleNetworkStatus{
+			Peers: []authpeer.TailscalePeerInfo{
+				{ShortName: "clarks-mac-studio", IPs: []netip.Addr{peerV4, peerV6}},
+			},
+		},
+	})
+
+	srv := NewServer("127.0.0.1:0", tbl, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	srv.SetLoopbackHosts(map[string]struct{}{
+		"demo.clarks-mac-studio.tunneler": {},
+		"custom.tunneler":                 {},
+	})
+
+	// 1. Active route hostname resolves strictly to 127.0.0.1 (no IPv6 leak).
+	res, err := QueryServer(t.Context(), srv.BoundAddr(), "demo.clarks-mac-studio.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer demo route: %v", err)
+	}
+	if res.RCode != dnsmessage.RCodeSuccess || len(res.IPs) != 1 || res.IPs[0].String() != "127.0.0.1" {
+		t.Fatalf("demo route IPs = %+v, want [127.0.0.1]", res.IPs)
+	}
+
+	// 2. Bare peer hostname and non-route subdomains keep resolving to peer's Tailscale IPs.
+	for _, host := range []string{"clarks-mac-studio.tunneler", "other.clarks-mac-studio.tunneler"} {
+		res, err = QueryServer(t.Context(), srv.BoundAddr(), host)
+		if err != nil {
+			t.Fatalf("QueryServer %s: %v", host, err)
+		}
+		if len(res.IPs) != 2 || res.IPs[0] != peerV4 || res.IPs[1] != peerV6 {
+			t.Fatalf("%s IPs = %+v, want [%v %v]", host, res.IPs, peerV4, peerV6)
+		}
+	}
+
+	// 3. Custom in-zone route hostname resolves to 127.0.0.1 even without a separate DNS rule.
+	res, err = QueryServer(t.Context(), srv.BoundAddr(), "custom.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer custom.tunneler: %v", err)
+	}
+	if res.RCode != dnsmessage.RCodeSuccess || len(res.IPs) != 1 || res.IPs[0].String() != "127.0.0.1" {
+		t.Fatalf("custom.tunneler IPs = %+v, want [127.0.0.1]", res.IPs)
+	}
+
+	// 4. Clearing loopback hosts restores peer's Tailscale IPs.
+	srv.SetLoopbackHosts(nil)
+	res, err = QueryServer(t.Context(), srv.BoundAddr(), "demo.clarks-mac-studio.tunneler")
+	if err != nil {
+		t.Fatalf("QueryServer after clear: %v", err)
+	}
+	if len(res.IPs) != 2 || res.IPs[0] != peerV4 || res.IPs[1] != peerV6 {
+		t.Fatalf("after clear IPs = %+v, want [%v %v]", res.IPs, peerV4, peerV6)
+	}
+}

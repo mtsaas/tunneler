@@ -35,7 +35,8 @@ type Server struct {
 	Addr string
 	Log  *slog.Logger
 
-	table atomic.Pointer[Table]
+	table         atomic.Pointer[Table]
+	loopbackHosts atomic.Pointer[map[string]struct{}]
 
 	mu        sync.Mutex
 	udpConn   net.PacketConn
@@ -67,6 +68,20 @@ func (s *Server) SetTable(tbl *Table) {
 	if tbl != nil {
 		s.table.Store(tbl)
 	}
+}
+
+// SetLoopbackHosts atomically updates the set of in-zone hostnames that should
+// resolve to 127.0.0.1 so local HTTPS SNI passthrough can route them over port
+// 443 without colliding with tailscale serve or other port-443 listeners.
+func (s *Server) SetLoopbackHosts(hosts map[string]struct{}) {
+	cp := make(map[string]struct{}, len(hosts))
+	for h := range hosts {
+		key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if key != "" {
+			cp[key] = struct{}{}
+		}
+	}
+	s.loopbackHosts.Store(&cp)
 }
 
 // Table returns the currently active resolution table.
@@ -349,7 +364,17 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 
 	soa := syntheticSOA(tbl.Domain())
 
-	if !match.Found {
+	ips := match.IPs
+	found := match.Found
+	if lh := s.loopbackHosts.Load(); lh != nil && len(*lh) > 0 {
+		key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
+		if _, ok := (*lh)[key]; ok {
+			ips = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+			found = true
+		}
+	}
+
+	if !found {
 		respHdr.RCode = dnsmessage.RCodeNameError
 		return packResponse(respHdr, q, nil, &soa, hasEDNS, isTCP, maxUDP)
 	}
@@ -359,11 +384,11 @@ func (s *Server) HandlePacket(raw []byte, isTCP bool) []byte {
 	var answers []dnsmessage.Resource
 	switch q.Type {
 	case dnsmessage.TypeA:
-		answers = buildARecords(q.Name, match.IPs)
+		answers = buildARecords(q.Name, ips)
 	case dnsmessage.TypeAAAA:
-		answers = buildAAAARecords(q.Name, match.IPs)
+		answers = buildAAAARecords(q.Name, ips)
 	case dnsmessage.TypeALL:
-		answers = append(buildARecords(q.Name, match.IPs), buildAAAARecords(q.Name, match.IPs)...)
+		answers = append(buildARecords(q.Name, ips), buildAAAARecords(q.Name, ips)...)
 	case dnsmessage.TypeSOA:
 		answers = []dnsmessage.Resource{soa}
 	default:

@@ -116,7 +116,13 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 		opts.RefreshInterval = 5 * time.Second
 	}
 	if opts.DiscoverIPs == nil {
-		opts.DiscoverIPs = LocalTailscaleIPs
+		opts.DiscoverIPs = func() []netip.Addr {
+			ips := []netip.Addr{
+				netip.AddrFrom4([4]byte{127, 0, 0, 1}),
+				netip.MustParseAddr("::1"),
+			}
+			return append(ips, LocalTailscaleIPs()...)
+		}
 	}
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -126,9 +132,10 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 		ln net.Listener
 	}
 	var (
-		mu        sync.Mutex
-		listeners = make(map[string]*activeListener)
-		wg        sync.WaitGroup
+		mu         sync.Mutex
+		listeners  = make(map[string]*activeListener)
+		lastErrLog = make(map[string]string)
+		wg         sync.WaitGroup
 	)
 
 	closeAll := func() {
@@ -152,6 +159,7 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 			if _, ok := want[addr]; !ok {
 				_ = al.ln.Close()
 				delete(listeners, addr)
+				delete(lastErrLog, addr)
 				opts.Log.Info("Stopped HTTPS port forwarder listener", "listen", addr)
 			}
 		}
@@ -161,9 +169,14 @@ func RunForwarder(ctx context.Context, opts ForwarderOptions) error {
 			}
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
-				opts.Log.Warn("HTTPS port forwarder bind failed; will retry", "listen", addr, "error", err)
+				msg := err.Error()
+				if lastErrLog[addr] != msg {
+					lastErrLog[addr] = msg
+					opts.Log.Warn("HTTPS port forwarder bind failed; will retry", "listen", addr, "error", err)
+				}
 				continue
 			}
+			delete(lastErrLog, addr)
 			listeners[addr] = &activeListener{ln: ln}
 			opts.Log.Info("HTTPS port forwarder listening", "listen", addr, "target", opts.Target)
 			wg.Add(1)

@@ -105,6 +105,7 @@ type RuntimeState struct {
 	Running         bool          `json:"running"`
 	ListenAddrs     []string      `json:"listen_addrs,omitempty"`
 	PublicPort      int           `json:"public_port,omitempty"`
+	ProxyPort       int           `json:"proxy_port,omitempty"`
 	ForwarderActive bool          `json:"forwarder_active,omitempty"`
 	Domain          string        `json:"domain,omitempty"`
 	PeerLabel       string        `json:"peer_label,omitempty"`

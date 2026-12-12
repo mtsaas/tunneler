@@ -60,6 +60,23 @@ type Manager struct {
 	lastTSRefresh  time.Time
 	lastState      RuntimeState
 	lastStateBytes []byte
+	loopbackHosts  map[string]struct{}
+}
+
+// SetLoopbackHosts configures the set of in-zone hostnames (such as active
+// HTTPS routes routed via local SNI passthrough) that should resolve to 127.0.0.1.
+func (m *Manager) SetLoopbackHosts(hosts map[string]struct{}) {
+	cp := make(map[string]struct{}, len(hosts))
+	for h := range hosts {
+		cp[h] = struct{}{}
+	}
+	m.mu.Lock()
+	m.loopbackHosts = cp
+	srv := m.srv
+	m.mu.Unlock()
+	if srv != nil {
+		srv.SetLoopbackHosts(cp)
+	}
 }
 
 func (m *Manager) init() {
@@ -238,6 +255,12 @@ func (m *Manager) ensureListener(desiredListen string, tbl *Table, now time.Time
 	}
 
 	newSrv := NewServer(desiredListen, tbl, m.Log)
+	m.mu.Lock()
+	lh := m.loopbackHosts
+	m.mu.Unlock()
+	if len(lh) > 0 {
+		newSrv.SetLoopbackHosts(lh)
+	}
 	m.lastBindTry = now
 	if err := newSrv.Start(); err != nil {
 		if m.bindErr != err.Error() {

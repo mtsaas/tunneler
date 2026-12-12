@@ -26,52 +26,69 @@ const (
 	defaultConfigPollInterval = 250 * time.Millisecond
 	defaultPIDPruneInterval   = 1 * time.Second
 	defaultProbeInterval      = 5 * time.Second
+	defaultPeerSyncInterval   = 3 * time.Second
 	defaultTailscaleRefresh   = 30 * time.Second
 	defaultBindRetryInterval  = 5 * time.Second
 	upstreamProbeTimeout      = 200 * time.Millisecond
+	peerRouteSyncTimeout      = 2 * time.Second
 )
 
 // Manager runs the built-in HTTPS reverse proxy inside "tunneler serve".
 // It watches routes.json and dns.json, prunes routes whose --pid process has
 // exited, maintains the local .tunneler-constrained ECDSA CA, binds Tailscale
-// port 443 (falling back to 15443 when unprivileged), and writes routes-state.json.
+// port 443 (falling back to 15443 when unprivileged), performs zero-MITM TLS
+// SNI passthrough to paired peers' port 15443 (avoiding port-443 conflicts
+// with tailscale serve), and writes routes-state.json.
 type Manager struct {
-	ConfigStore  *ConfigStore
-	DNSStore     *localdns.ConfigStore
-	AuthStore    *authpeer.Store
-	TLSDir       string
-	StatePath    string
-	SelfHostname string
-	Log          *slog.Logger
+	ConfigStore         *ConfigStore
+	DNSStore            *localdns.ConfigStore
+	AuthStore           *authpeer.Store
+	TLSDir              string
+	StatePath           string
+	PeerSyncTriggerPath string
+	SelfHostname        string
+	Log                 *slog.Logger
+
+	// OnLoopbackRoutesChanged is called whenever the set of active HTTPS route
+	// hostnames (local + paired peers) that should resolve to 127.0.0.1 changes.
+	OnLoopbackRoutesChanged func(hosts map[string]struct{})
 
 	// Overridable hooks for unit tests.
-	TailscaleStatus func(ctx context.Context) *authpeer.TailscaleNetworkStatus
-	DiscoverIPs     func() []netip.Addr
-	InspectFwd      func(ctx context.Context) (active, installed bool, detail string)
-	ProcessAliveFn  func(pid int) bool
-	ProbeUpstreamFn func(ctx context.Context, target string) bool
+	TailscaleStatus  func(ctx context.Context) *authpeer.TailscaleNetworkStatus
+	DiscoverIPs      func() []netip.Addr
+	InspectFwd       func(ctx context.Context) (active, installed bool, detail string)
+	ProcessAliveFn   func(pid int) bool
+	ProbeUpstreamFn  func(ctx context.Context, target string) bool
+	ListPeerRoutesFn func(ctx context.Context, peer authpeer.PeerConfig) (*PeerRoutesResponse, error)
 
 	ConfigPollInterval time.Duration
 	PIDPruneInterval   time.Duration
 	ProbeInterval      time.Duration
+	PeerSyncInterval   time.Duration
 	BindRetryInterval  time.Duration
 
-	mu          sync.Mutex
-	proxy       *Proxy
-	ca          *LocalCA
-	httpSrv     *http.Server
-	listeners   map[string]net.Listener
-	listenKey   string
-	publicPort  int
-	fwdActive   bool
-	domain      string
-	peerLabel   string
-	lastState   RuntimeState
-	lastErr     string
-	lastCfg     Config
-	reconcileCh chan struct{}
-	readyOnce   sync.Once
-	readyCh     chan struct{}
+	mu                sync.Mutex
+	proxy             *Proxy
+	ca                *LocalCA
+	httpSrv           *http.Server
+	listeners         map[string]net.Listener
+	sniMuxes          []*SNIMuxListener
+	remoteTargets     map[string]string
+	peerRoutes        map[string]map[string]string
+	peerFails         map[string]int
+	lastLoopbackHosts map[string]struct{}
+	listenKey         string
+	publicPort        int
+	proxyPort         int
+	fwdActive         bool
+	domain            string
+	peerLabel         string
+	lastState         RuntimeState
+	lastErr           string
+	lastCfg           Config
+	reconcileCh       chan struct{}
+	readyOnce         sync.Once
+	readyCh           chan struct{}
 }
 
 // Ready returns a channel closed after the first reconciliation pass completes.
@@ -149,6 +166,9 @@ func (m *Manager) Run(ctx context.Context) error {
 	if m.ProbeUpstreamFn == nil {
 		m.ProbeUpstreamFn = probeTCPUpstream
 	}
+	if m.ListPeerRoutesFn == nil {
+		m.ListPeerRoutesFn = ListPeerRoutes
+	}
 	if m.ConfigPollInterval <= 0 {
 		m.ConfigPollInterval = defaultConfigPollInterval
 	}
@@ -158,15 +178,19 @@ func (m *Manager) Run(ctx context.Context) error {
 	if m.ProbeInterval <= 0 {
 		m.ProbeInterval = defaultProbeInterval
 	}
+	if m.PeerSyncInterval <= 0 {
+		m.PeerSyncInterval = defaultPeerSyncInterval
+	}
 	if m.BindRetryInterval <= 0 {
 		m.BindRetryInterval = defaultBindRetryInterval
 	}
 
 	tsNet := m.TailscaleStatus(ctx)
-	var lastCfgMod, lastDNSMod, lastAuthMod time.Time
+	var lastCfgMod, lastDNSMod, lastAuthMod, lastSyncTrigMod time.Time
 	var lastCfgRev int64 = -1
 
 	m.reconcile(ctx, tsNet, true)
+	m.syncPeerRoutes(ctx, tsNet)
 	m.readyOnce.Do(func() { close(m.readyCh) })
 
 	pollTicker := time.NewTicker(m.ConfigPollInterval)
@@ -175,6 +199,8 @@ func (m *Manager) Run(ctx context.Context) error {
 	defer pidTicker.Stop()
 	probeTicker := time.NewTicker(m.ProbeInterval)
 	defer probeTicker.Stop()
+	peerSyncTicker := time.NewTicker(m.PeerSyncInterval)
+	defer peerSyncTicker.Stop()
 	tsTicker := time.NewTicker(defaultTailscaleRefresh)
 	defer tsTicker.Stop()
 	retryTicker := time.NewTicker(m.BindRetryInterval)
@@ -192,6 +218,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			cfgMod := modTimeOf(m.configPath())
 			dnsMod := modTimeOf(m.dnsPath())
 			authMod := modTimeOf(m.authPath())
+			trigMod := modTimeOf(m.PeerSyncTriggerPath)
 			changed := !cfgMod.Equal(lastCfgMod) || !dnsMod.Equal(lastDNSMod) || !authMod.Equal(lastAuthMod)
 			if !changed {
 				if cfg, err := m.ConfigStore.Load(ctx); err == nil && cfg.Revision != lastCfgRev {
@@ -205,6 +232,10 @@ func (m *Manager) Run(ctx context.Context) error {
 				lastCfgRev = m.lastCfg.Revision
 				m.mu.Unlock()
 			}
+			if !trigMod.Equal(lastSyncTrigMod) {
+				lastSyncTrigMod = trigMod
+				m.syncPeerRoutes(ctx, tsNet)
+			}
 		case <-pidTicker.C:
 			if m.ConfigStore != nil {
 				if _, pruned, err := m.ConfigStore.PruneDeadPIDs(ctx, m.ProcessAliveFn); err == nil && len(pruned) > 0 {
@@ -216,9 +247,12 @@ func (m *Manager) Run(ctx context.Context) error {
 			}
 		case <-probeTicker.C:
 			m.reconcile(ctx, tsNet, true)
+		case <-peerSyncTicker.C:
+			m.syncPeerRoutes(ctx, tsNet)
 		case <-tsTicker.C:
 			tsNet = m.TailscaleStatus(ctx)
 			m.reconcile(ctx, tsNet, false)
+			m.syncPeerRoutes(ctx, tsNet)
 		case <-retryTicker.C:
 			m.mu.Lock()
 			needRetry := len(m.listeners) == 0 || m.lastErr != ""
@@ -295,7 +329,7 @@ func (m *Manager) reconcile(ctx context.Context, tsNet *authpeer.TailscaleNetwor
 
 	// Reconcile TLS listeners.
 	fwdActive, _, _ := m.InspectFwd(ctx)
-	listenAddrs, publicPort, bindErr := m.ensureListeners(cfg, ca, tsNet, fwdActive)
+	listenAddrs, publicPort, proxyPort, bindErr := m.ensureListeners(ctx, cfg, ca, tsNet, fwdActive)
 
 	activeRoutes := make([]ActiveRoute, 0, len(cfg.Routes))
 	for _, r := range cfg.Routes {
@@ -325,6 +359,7 @@ func (m *Manager) reconcile(ctx context.Context, tsNet *authpeer.TailscaleNetwor
 		Running:         len(listenAddrs) > 0,
 		ListenAddrs:     listenAddrs,
 		PublicPort:      publicPort,
+		ProxyPort:       proxyPort,
 		ForwarderActive: fwdActive,
 		Domain:          domain,
 		PeerLabel:       peerLabel,
@@ -343,8 +378,11 @@ func (m *Manager) reconcile(ctx context.Context, tsNet *authpeer.TailscaleNetwor
 	m.domain = domain
 	m.peerLabel = peerLabel
 	m.publicPort = publicPort
+	m.proxyPort = proxyPort
 	m.fwdActive = fwdActive
 	m.mu.Unlock()
+
+	m.refreshSNITargetsAndDNS()
 
 	if m.StatePath != "" {
 		if err := WriteRuntimeState(m.StatePath, state); err != nil {
@@ -370,7 +408,7 @@ func (m *Manager) ensureCA(peerLabel, domain string) (*LocalCA, error) {
 	return ca, nil
 }
 
-func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.TailscaleNetworkStatus, fwdActive bool) ([]string, int, error) {
+func (m *Manager) ensureListeners(ctx context.Context, cfg Config, ca *LocalCA, tsNet *authpeer.TailscaleNetworkStatus, fwdActive bool) ([]string, int, int, error) {
 	desiredTargets, wantPort, key := m.desiredListenPlan(cfg, tsNet, fwdActive)
 
 	m.mu.Lock()
@@ -381,17 +419,24 @@ func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.Tails
 		}
 		slices.Sort(addrs)
 		port := m.publicPort
+		pPort := m.proxyPort
 		m.mu.Unlock()
-		return addrs, port, nil
+		return addrs, port, pPort, nil
 	}
 	// Close old listeners before rebinding.
 	old := m.listeners
+	oldMuxes := m.sniMuxes
+	currentRemotes := copyStringMap(m.remoteTargets)
 	m.listeners = make(map[string]net.Listener)
+	m.sniMuxes = nil
 	m.listenKey = ""
 	m.mu.Unlock()
 
 	for _, ln := range old {
 		_ = ln.Close()
+	}
+	for _, mux := range oldMuxes {
+		_ = mux.Close()
 	}
 
 	tlsCfg := TLSConfig(ca)
@@ -402,15 +447,29 @@ func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.Tails
 	}
 
 	bound := make(map[string]net.Listener)
+	var newMuxes []*SNIMuxListener
 	var bindErrs []string
 
-	tryBind := func(addrs []string) bool {
+	tryBind := func(addrs []string, useSNIMux bool) bool {
 		okAny := false
 		for _, addr := range addrs {
-			ln, err := tls.Listen("tcp", addr, tlsCfg)
-			if err != nil {
-				bindErrs = append(bindErrs, fmt.Sprintf("%s: %v", addr, err))
-				continue
+			var ln net.Listener
+			var err error
+			if useSNIMux {
+				rawLn, lErr := net.Listen("tcp", addr)
+				if lErr != nil {
+					bindErrs = append(bindErrs, fmt.Sprintf("%s: %v", addr, lErr))
+					continue
+				}
+				mux := NewSNIMuxListener(ctx, rawLn, currentRemotes, m.Log)
+				newMuxes = append(newMuxes, mux)
+				ln = tls.NewListener(mux, tlsCfg)
+			} else {
+				ln, err = tls.Listen("tcp", addr, tlsCfg)
+				if err != nil {
+					bindErrs = append(bindErrs, fmt.Sprintf("%s: %v", addr, err))
+					continue
+				}
 			}
 			bound[addr] = ln
 			okAny = true
@@ -424,50 +483,66 @@ func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.Tails
 	}
 
 	publicPort := wantPort
+	proxyPort := DefaultFallbackPort
 	if cfg.Listen != "" {
-		// Explicit override: bind only that address.
-		if tryBind(desiredTargets) {
+		// Explicit override: bind only that address; enable SNI mux on loopback binds.
+		if tryBind(desiredTargets, isLoopbackListenAddr(cfg.Listen)) {
 			for _, ln := range bound {
 				if _, pStr, err := net.SplitHostPort(ln.Addr().String()); err == nil {
 					if p, pErr := strconv.Atoi(pStr); pErr == nil {
 						publicPort = p
+						proxyPort = p
 					}
 				}
 			}
 		}
 	} else {
 		// Automatic mode:
-		// 1. If macOS forwarder is active, bind 127.0.0.1:15443 and advertise port 443.
-		// 2. Otherwise try direct Tailscale :443 first (succeeds on Windows, Linux w/ sysctl, or root).
-		// 3. Fall back gracefully to 127.0.0.1:15443 + <tailscale-ip>:15443 so routes still work.
+		// 1. Always expose unprivileged <tailscale-ip>:15443 so paired peers can
+		//    SNI-passthrough directly to this machine without colliding with
+		//    tailscale serve on port 443.
+		// 2. If macOS forwarder is active, bind 127.0.0.1:15443 (SNI-muxed) and
+		//    advertise publicPort 443.
+		// 3. Otherwise try direct 127.0.0.1:443 (SNI-muxed) + <tailscale-ip>:443
+		//    (succeeds on Windows, Linux w/ sysctl, or root), plus <tailscale-ip>:15443.
+		// 4. Fall back gracefully to 127.0.0.1:15443 (SNI-muxed) + <tailscale-ip>:15443.
+		tsIPs := m.resolveBindTailscaleIPs(tsNet)
+		tsFallbackAddrs := make([]string, 0, len(tsIPs))
+		for _, ip := range tsIPs {
+			tsFallbackAddrs = append(tsFallbackAddrs, net.JoinHostPort(ip.String(), strconv.Itoa(DefaultFallbackPort)))
+		}
+
 		if fwdActive {
-			if tryBind([]string{DefaultFallbackListenAddr}) {
+			if tryBind([]string{DefaultFallbackListenAddr}, true) {
 				publicPort = DefaultHTTPSPort
+				proxyPort = DefaultFallbackPort
+			}
+			// Also bind Tailscale IPs on unprivileged :15443 for peer-to-peer SNI passthrough.
+			if len(tsFallbackAddrs) > 0 {
+				tryBind(tsFallbackAddrs, false)
 			}
 		} else {
-			tsIPs := m.resolveBindTailscaleIPs(tsNet)
-			if len(tsIPs) > 0 {
-				port443Addrs := make([]string, 0, len(tsIPs))
-				for _, ip := range tsIPs {
-					port443Addrs = append(port443Addrs, net.JoinHostPort(ip.String(), strconv.Itoa(DefaultHTTPSPort)))
-				}
-				if tryBind(port443Addrs) {
-					publicPort = DefaultHTTPSPort
+			ts443Addrs := make([]string, 0, len(tsIPs))
+			for _, ip := range tsIPs {
+				ts443Addrs = append(ts443Addrs, net.JoinHostPort(ip.String(), strconv.Itoa(DefaultHTTPSPort)))
+			}
+			local443OK := tryBind([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(DefaultHTTPSPort))}, true)
+			ts443OK := len(ts443Addrs) > 0 && tryBind(ts443Addrs, false)
+			if local443OK || ts443OK {
+				publicPort = DefaultHTTPSPort
+				if len(tsFallbackAddrs) > 0 && tryBind(tsFallbackAddrs, false) {
+					proxyPort = DefaultFallbackPort
 				} else {
-					// Fallback to unprivileged port 15443 on loopback + Tailscale IPs.
-					bindErrs = nil
-					fallbackAddrs := []string{DefaultFallbackListenAddr}
-					for _, ip := range tsIPs {
-						fallbackAddrs = append(fallbackAddrs, net.JoinHostPort(ip.String(), strconv.Itoa(DefaultFallbackPort)))
-					}
-					if tryBind(fallbackAddrs) {
-						publicPort = DefaultFallbackPort
-					}
+					proxyPort = DefaultHTTPSPort
 				}
 			} else {
-				// No Tailscale IP detected yet; bind loopback fallback so local testing works.
-				if tryBind([]string{DefaultFallbackListenAddr}) {
+				// Fallback to unprivileged port 15443 on loopback (SNI-muxed) + Tailscale IPs.
+				bindErrs = nil
+				localOK := tryBind([]string{DefaultFallbackListenAddr}, true)
+				tsOK := len(tsFallbackAddrs) > 0 && tryBind(tsFallbackAddrs, false)
+				if localOK || tsOK {
 					publicPort = DefaultFallbackPort
+					proxyPort = DefaultFallbackPort
 				}
 			}
 		}
@@ -482,9 +557,11 @@ func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.Tails
 	m.mu.Lock()
 	m.httpSrv = srv
 	m.listeners = bound
+	m.sniMuxes = newMuxes
 	if len(bound) > 0 {
 		m.listenKey = key
 		m.publicPort = publicPort
+		m.proxyPort = proxyPort
 	}
 	m.mu.Unlock()
 
@@ -493,10 +570,10 @@ func (m *Manager) ensureListeners(cfg Config, ca *LocalCA, tsNet *authpeer.Tails
 		if len(bindErrs) > 0 {
 			errMsg = strings.Join(bindErrs, "; ")
 		}
-		return nil, 0, errors.New(errMsg)
+		return nil, 0, 0, errors.New(errMsg)
 	}
-	m.Log.Info("HTTPS route proxy listening", "addrs", strings.Join(addrs, ", "), "public_port", publicPort)
-	return addrs, publicPort, nil
+	m.Log.Info("HTTPS route proxy listening", "addrs", strings.Join(addrs, ", "), "public_port", publicPort, "proxy_port", proxyPort)
+	return addrs, publicPort, proxyPort, nil
 }
 
 func (m *Manager) desiredListenPlan(cfg Config, tsNet *authpeer.TailscaleNetworkStatus, fwdActive bool) (addrs []string, publicPort int, key string) {
@@ -510,13 +587,13 @@ func (m *Manager) desiredListenPlan(cfg Config, tsNet *authpeer.TailscaleNetwork
 		}
 		return []string{addr}, port, "explicit:" + addr
 	}
-	if fwdActive {
-		return []string{DefaultFallbackListenAddr}, DefaultHTTPSPort, "fwd:" + DefaultFallbackListenAddr
-	}
 	ips := m.resolveBindTailscaleIPs(tsNet)
 	parts := make([]string, 0, len(ips))
 	for _, ip := range ips {
 		parts = append(parts, ip.String())
+	}
+	if fwdActive {
+		return []string{DefaultFallbackListenAddr}, DefaultHTTPSPort, "fwd:" + DefaultFallbackListenAddr + "|" + strings.Join(parts, ",")
 	}
 	return nil, DefaultHTTPSPort, "auto:" + strings.Join(parts, ",")
 }
@@ -607,17 +684,190 @@ func (m *Manager) recordError(msg string) {
 	}
 }
 
+func (m *Manager) syncPeerRoutes(ctx context.Context, _ *authpeer.TailscaleNetworkStatus) {
+	if m.AuthStore == nil {
+		return
+	}
+	peers, err := m.AuthStore.ListPeers(ctx)
+	if err != nil {
+		return
+	}
+	if len(peers) == 0 {
+		m.mu.Lock()
+		m.peerRoutes = nil
+		m.peerFails = nil
+		m.mu.Unlock()
+		m.refreshSNITargetsAndDNS()
+		return
+	}
+
+	certPEM, keyPEM, _, idErr := m.AuthStore.EnsureIdentityPEM(ctx, m.SelfHostname)
+	if idErr != nil {
+		return
+	}
+
+	type peerResult struct {
+		fp      string
+		targets map[string]string
+		ok      bool
+	}
+	results := make([]peerResult, len(peers))
+	var wg sync.WaitGroup
+	for i, p := range peers {
+		addr := p.ReachableAddress()
+		if addr == "" {
+			results[i] = peerResult{fp: p.Fingerprint, ok: false}
+			continue
+		}
+		peerHost, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			peerHost = addr
+		}
+		wg.Add(1)
+		go func(idx int, tp authpeer.TrustedPeer, reachAddr, host string) {
+			defer wg.Done()
+			qCtx, cancel := context.WithTimeout(ctx, peerRouteSyncTimeout)
+			defer cancel()
+			resp, qErr := m.ListPeerRoutesFn(qCtx, authpeer.PeerConfig{
+				Address:           reachAddr,
+				ServerFingerprint: tp.Fingerprint,
+				ClientCertPEM:     certPEM,
+				ClientKeyPEM:      keyPEM,
+			})
+			if qErr != nil {
+				results[idx] = peerResult{fp: tp.Fingerprint, ok: false}
+				return
+			}
+			pPort := resp.ProxyPort
+			if pPort <= 0 {
+				pPort = DefaultFallbackPort
+			}
+			dialTarget := net.JoinHostPort(host, strconv.Itoa(pPort))
+			targets := make(map[string]string, len(resp.Routes))
+			for _, ar := range resp.Routes {
+				h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(ar.Host)), ".")
+				if h != "" {
+					targets[h] = dialTarget
+				}
+			}
+			results[idx] = peerResult{fp: tp.Fingerprint, targets: targets, ok: true}
+		}(i, p, addr, peerHost)
+	}
+	wg.Wait()
+
+	activeFPs := make(map[string]struct{}, len(peers))
+	for _, p := range peers {
+		activeFPs[p.Fingerprint] = struct{}{}
+	}
+
+	m.mu.Lock()
+	if m.peerRoutes == nil {
+		m.peerRoutes = make(map[string]map[string]string)
+	}
+	if m.peerFails == nil {
+		m.peerFails = make(map[string]int)
+	}
+	// Prune revoked/removed peers immediately.
+	for fp := range m.peerRoutes {
+		if _, ok := activeFPs[fp]; !ok {
+			delete(m.peerRoutes, fp)
+			delete(m.peerFails, fp)
+		}
+	}
+	for _, res := range results {
+		if res.ok {
+			m.peerRoutes[res.fp] = res.targets
+			m.peerFails[res.fp] = 0
+		} else {
+			m.peerFails[res.fp]++
+			if m.peerFails[res.fp] >= 3 {
+				delete(m.peerRoutes, res.fp)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	m.refreshSNITargetsAndDNS()
+}
+
+func (m *Manager) refreshSNITargetsAndDNS() {
+	m.mu.Lock()
+	localHosts := make(map[string]struct{}, len(m.lastState.Routes))
+	for _, r := range m.lastState.Routes {
+		if h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(r.Host)), "."); h != "" {
+			localHosts[h] = struct{}{}
+		}
+	}
+	merged := make(map[string]string)
+	for _, pMap := range m.peerRoutes {
+		for host, target := range pMap {
+			if _, isLocal := localHosts[host]; isLocal {
+				continue
+			}
+			merged[host] = target
+		}
+	}
+	m.remoteTargets = merged
+	muxes := append([]*SNIMuxListener(nil), m.sniMuxes...)
+	m.mu.Unlock()
+
+	for _, mux := range muxes {
+		mux.SetRemoteTargets(merged)
+	}
+	m.publishLoopbackHosts()
+}
+
+func (m *Manager) publishLoopbackHosts() {
+	cb := m.OnLoopbackRoutesChanged
+	if cb == nil {
+		return
+	}
+	m.mu.Lock()
+	want := make(map[string]struct{})
+	if m.lastState.Running && m.publicPort == DefaultHTTPSPort {
+		for _, r := range m.lastState.Routes {
+			if h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(r.Host)), "."); h != "" {
+				want[h] = struct{}{}
+			}
+		}
+		for h := range m.remoteTargets {
+			if h != "" {
+				want[h] = struct{}{}
+			}
+		}
+	}
+	if equalHostSets(m.lastLoopbackHosts, want) {
+		m.mu.Unlock()
+		return
+	}
+	cached := make(map[string]struct{}, len(want))
+	for h := range want {
+		cached[h] = struct{}{}
+	}
+	m.lastLoopbackHosts = cached
+	m.mu.Unlock()
+
+	cb(want)
+}
+
 func (m *Manager) shutdown() {
 	m.mu.Lock()
 	srv := m.httpSrv
 	lns := m.listeners
+	muxes := m.sniMuxes
 	m.listeners = make(map[string]net.Listener)
+	m.sniMuxes = nil
+	m.lastLoopbackHosts = nil
 	st := m.lastState
 	st.Running = false
 	st.UpdatedAt = time.Now().UTC()
 	m.lastState = st
+	cb := m.OnLoopbackRoutesChanged
 	m.mu.Unlock()
 
+	if cb != nil {
+		cb(nil)
+	}
 	if srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = srv.Shutdown(shutCtx)
@@ -626,9 +876,43 @@ func (m *Manager) shutdown() {
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
+	for _, mux := range muxes {
+		_ = mux.Close()
+	}
 	if m.StatePath != "" {
 		_ = WriteRuntimeState(m.StatePath, st)
 	}
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	return IsLoopbackHost(host)
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func equalHostSets(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveSelfLabel(tsNet *authpeer.TailscaleNetworkStatus, fallbackHost string) string {

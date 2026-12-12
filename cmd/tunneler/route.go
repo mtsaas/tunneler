@@ -45,6 +45,23 @@ func routesTLSDir() (string, error) {
 	return filepath.Join(dir, "tunneler", "tls"), nil
 }
 
+func routesPeerSyncTriggerPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tunneler", "routes-peer-sync"), nil
+}
+
+func touchPeerRouteSyncTrigger() {
+	path, err := routesPeerSyncTriggerPath()
+	if err != nil || path == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = os.WriteFile(path, []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0o600)
+}
+
 func routeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "route",
@@ -249,6 +266,12 @@ func runRemoteRouteAdd(ctx context.Context, onPeer, rawName, target string, pres
 	if err != nil {
 		return err
 	}
+	touchPeerRouteSyncTrigger()
+	if statePath, sErr := routesStatePath(); sErr == nil {
+		if rt, alive := readRoutesDaemonState(statePath); alive && rt.Running && rt.PublicPort == httpsroute.DefaultHTTPSPort && resp.Route.Host != "" {
+			resp.Route.URL = "https://" + resp.Route.Host
+		}
+	}
 	verb := "Added"
 	if resp.Replaced {
 		verb = "Updated"
@@ -394,7 +417,15 @@ $ tunneler route list -o json`,
 							remoteGroups[idx].Domain = resp.Domain
 							remoteGroups[idx].PublicPort = resp.PublicPort
 							if resp.Routes != nil {
-								remoteGroups[idx].Routes = resp.Routes
+								routesCopy := append([]httpsroute.ActiveRoute(nil), resp.Routes...)
+								if daemonAlive && rt.Running && rt.PublicPort == httpsroute.DefaultHTTPSPort {
+									for j := range routesCopy {
+										if routesCopy[j].Host != "" {
+											routesCopy[j].URL = "https://" + routesCopy[j].Host
+										}
+									}
+								}
+								remoteGroups[idx].Routes = routesCopy
 							}
 							if resp.Hostname != "" {
 								remoteGroups[idx].Peer = resp.Hostname
@@ -505,6 +536,7 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 				if err != nil {
 					return err
 				}
+				touchPeerRouteSyncTrigger()
 				peerDisplay := tp.Name
 				if resp.Hostname != "" {
 					peerDisplay = resp.Hostname

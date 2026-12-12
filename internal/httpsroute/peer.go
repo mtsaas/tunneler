@@ -42,6 +42,7 @@ type PeerRoutesResponse struct {
 	Domain     string        `json:"domain,omitempty"`
 	Running    bool          `json:"running"`
 	PublicPort int           `json:"public_port,omitempty"`
+	ProxyPort  int           `json:"proxy_port,omitempty"`
 	Routes     []ActiveRoute `json:"routes"`
 	Error      string        `json:"error,omitempty"`
 }
@@ -135,6 +136,7 @@ func (s *PeerServer) handleList(w http.ResponseWriter, _ *http.Request) {
 		Domain:     snap.Domain,
 		Running:    snap.Running,
 		PublicPort: snap.PublicPort,
+		ProxyPort:  snap.ProxyPort,
 		Routes:     routes,
 		Error:      snap.Error,
 	})
