@@ -358,6 +358,9 @@ $ tunneler route list -o json`,
 					})
 				}
 			}
+			if localRoutes == nil {
+				localRoutes = []httpsroute.ActiveRoute{}
+			}
 
 			type remoteGroup struct {
 				Peer       string                   `json:"peer"`
@@ -505,13 +508,17 @@ func routeRemoveCmd() *cobra.Command {
 	var removeAll bool
 
 	cmd := &cobra.Command{
-		Use:     "remove [name]...",
+		Use:     "remove [name|url]...",
 		Aliases: []string{"rm"},
 		Short:   "Remove one or more HTTPS routes",
-		Long: `Remove one or more HTTPS routes by subdomain name or full hostname.
-Pass --all to remove every route on the target machine, or --on <peer> to
-remove routes hosted on a paired peer over mutual TLS.`,
+		Long: `Remove one or more HTTPS routes by subdomain name, full hostname, or URL.
+
+If a route is not found locally and --on is not specified, tunneler checks
+connected paired peers and removes it automatically when it uniquely matches a
+peer route (or matches a peer's full hostname/URL). Pass --on <peer> to target
+a specific peer explicitly, or --all to remove every route on the target machine.`,
 		Example: `$ tunneler route remove slot2
+$ tunneler route remove https://demo.clarks-mac-studio.tunneler
 $ tunneler route remove slot2 dashboard
 $ tunneler route remove --all
 $ tunneler route remove slot2 --on clarks-mac-studio`,
@@ -524,13 +531,23 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 				return usageError{errors.New("specify one or more route names to remove, or pass --all")}
 			}
 
+			cleanedArgs := make([]string, 0, len(args))
+			for _, a := range args {
+				if k := httpsroute.NormalizeRouteLookupKey(a); k != "" {
+					cleanedArgs = append(cleanedArgs, k)
+				}
+			}
+			if !removeAll && len(cleanedArgs) == 0 {
+				return usageError{errors.New("specify one or more route names to remove, or pass --all")}
+			}
+
 			if strings.TrimSpace(onPeer) != "" {
 				tp, peerCfg, err := resolvePeerClientConfig(ctx, onPeer)
 				if err != nil {
 					return err
 				}
 				resp, err := httpsroute.RemovePeerRoutes(ctx, peerCfg, httpsroute.RemoveRouteRequest{
-					Names: args,
+					Names: cleanedArgs,
 					All:   removeAll,
 				})
 				if err != nil {
@@ -563,26 +580,205 @@ $ tunneler route remove slot2 --on clarks-mac-studio`,
 			if err != nil {
 				return err
 			}
-			cfg, removed, err := httpsroute.NewConfigStore(cfgPath).RemoveRoutes(ctx, args, removeAll, peerLabel, domain)
+			cfg, localRemoved, err := httpsroute.NewConfigStore(cfgPath).RemoveRoutes(ctx, cleanedArgs, removeAll, peerLabel, domain)
 			if err != nil {
 				return err
 			}
-			if len(removed) == 0 {
-				return errors.New("no matching local HTTPS route found")
+			if len(localRemoved) > 0 {
+				statePath, _ := routesStatePath()
+				_, _ = waitForRoutesDaemonRevision(ctx, statePath, cfg.Revision, daemonSyncWaitTimeout)
 			}
 
-			statePath, _ := routesStatePath()
-			_, _ = waitForRoutesDaemonRevision(ctx, statePath, cfg.Revision, daemonSyncWaitTimeout)
-
-			names := make([]string, 0, len(removed))
-			for _, r := range removed {
-				names = append(names, r.Name)
+			if removeAll {
+				if len(localRemoved) == 0 {
+					return errors.New("no local HTTPS routes found (pass --on <peer> to remove routes on a paired peer)")
+				}
+				names := make([]string, 0, len(localRemoved))
+				for _, r := range localRemoved {
+					names = append(names, r.Name)
+				}
+				result(map[string]any{
+					"event":    "route_removed",
+					"removed":  localRemoved,
+					"revision": cfg.Revision,
+				}, fmt.Sprintf("Removed %d HTTPS route(s): %s", len(localRemoved), printable(strings.Join(names, ", "))))
+				return nil
 			}
-			result(map[string]any{
+
+			// Determine which requested keys were not satisfied locally, then check paired peers.
+			localMatchedKeys := make(map[string]struct{}, len(localRemoved)*2)
+			for _, r := range localRemoved {
+				localMatchedKeys[strings.ToLower(r.Name)] = struct{}{}
+				if h := r.FullHost(peerLabel, domain); h != "" {
+					localMatchedKeys[strings.ToLower(h)] = struct{}{}
+				}
+			}
+			var unmatched []string
+			for _, k := range cleanedArgs {
+				if _, ok := localMatchedKeys[k]; ok {
+					continue
+				}
+				if norm, nErr := httpsroute.NormalizeRouteName(k, peerLabel, domain); nErr == nil {
+					if _, ok := localMatchedKeys[strings.ToLower(norm)]; ok {
+						continue
+					}
+				}
+				unmatched = append(unmatched, k)
+			}
+
+			type remoteRemoval struct {
+				Peer    string             `json:"peer"`
+				Removed []httpsroute.Route `json:"removed"`
+			}
+			var remoteRemovals []remoteRemoval
+
+			if len(unmatched) > 0 {
+				peers, _, _, idErr := loadAllPairedPeerConfigs(ctx)
+				if idErr == nil && len(peers) > 0 {
+					type peerListing struct {
+						item peerWithConfig
+						resp *httpsroute.PeerRoutesResponse
+					}
+					listings := make([]peerListing, len(peers))
+					var wg sync.WaitGroup
+					for i, item := range peers {
+						listings[i].item = item
+						if item.cfg.Address == "" {
+							continue
+						}
+						wg.Add(1)
+						go func(idx int, p peerWithConfig) {
+							defer wg.Done()
+							qCtx, cancel := context.WithTimeout(ctx, peerRouteQueryTimeout)
+							defer cancel()
+							if resp, qErr := httpsroute.ListPeerRoutes(qCtx, p.cfg); qErr == nil {
+								listings[idx].resp = resp
+							}
+						}(i, item)
+					}
+					wg.Wait()
+
+					type matchedPeerRoute struct {
+						idx       int
+						routeName string
+						peerLabel string
+					}
+					toRemoveByPeer := make(map[int][]string)
+					for _, key := range unmatched {
+						var hostMatches []matchedPeerRoute
+						var nameMatches []matchedPeerRoute
+						for i, l := range listings {
+							if l.resp == nil {
+								continue
+							}
+							pName := l.item.peer.Name
+							if l.resp.PeerLabel != "" {
+								pName = l.resp.PeerLabel
+							} else if l.resp.Hostname != "" {
+								pName = l.resp.Hostname
+							}
+							for _, ar := range l.resp.Routes {
+								if strings.EqualFold(ar.Host, key) {
+									hostMatches = append(hostMatches, matchedPeerRoute{idx: i, routeName: ar.Name, peerLabel: pName})
+								} else if strings.EqualFold(ar.Name, key) {
+									nameMatches = append(nameMatches, matchedPeerRoute{idx: i, routeName: ar.Name, peerLabel: pName})
+								}
+							}
+						}
+						matches := hostMatches
+						if len(matches) == 0 {
+							matches = nameMatches
+						}
+						if len(matches) > 1 {
+							peerNames := make([]string, 0, len(matches))
+							for _, m := range matches {
+								peerNames = append(peerNames, m.peerLabel)
+							}
+							return fmt.Errorf("route %q exists on multiple paired peers (%s); specify --on <peer> or pass the full URL", key, strings.Join(peerNames, ", "))
+						}
+						if len(matches) == 1 {
+							m := matches[0]
+							if !slices.Contains(toRemoveByPeer[m.idx], m.routeName) {
+								toRemoveByPeer[m.idx] = append(toRemoveByPeer[m.idx], m.routeName)
+							}
+						}
+					}
+
+					peerIdxs := make([]int, 0, len(toRemoveByPeer))
+					for idx := range toRemoveByPeer {
+						peerIdxs = append(peerIdxs, idx)
+					}
+					slices.Sort(peerIdxs)
+
+					for _, idx := range peerIdxs {
+						l := listings[idx]
+						resp, rErr := httpsroute.RemovePeerRoutes(ctx, l.item.cfg, httpsroute.RemoveRouteRequest{
+							Names: toRemoveByPeer[idx],
+						})
+						if rErr != nil {
+							return rErr
+						}
+						if len(resp.Removed) > 0 {
+							pDisplay := l.item.peer.Name
+							if resp.Hostname != "" {
+								pDisplay = resp.Hostname
+							}
+							remoteRemovals = append(remoteRemovals, remoteRemoval{
+								Peer:    pDisplay,
+								Removed: resp.Removed,
+							})
+						}
+					}
+					if len(remoteRemovals) > 0 {
+						touchPeerRouteSyncTrigger()
+					}
+				}
+			}
+
+			if len(localRemoved) == 0 && len(remoteRemovals) == 0 {
+				return errors.New("no matching HTTPS route found")
+			}
+
+			// Single remote peer removed (and no local routes): match the --on output shape cleanly.
+			if len(localRemoved) == 0 && len(remoteRemovals) == 1 {
+				rr := remoteRemovals[0]
+				names := make([]string, 0, len(rr.Removed))
+				for _, r := range rr.Removed {
+					names = append(names, r.Name)
+				}
+				result(map[string]any{
+					"event":   "route_removed",
+					"remote":  true,
+					"peer":    rr.Peer,
+					"removed": rr.Removed,
+				}, fmt.Sprintf("Removed %d HTTPS route(s) on %s: %s", len(rr.Removed), printable(rr.Peer), printable(strings.Join(names, ", "))))
+				return nil
+			}
+
+			var lines []string
+			if len(localRemoved) > 0 {
+				names := make([]string, 0, len(localRemoved))
+				for _, r := range localRemoved {
+					names = append(names, r.Name)
+				}
+				lines = append(lines, fmt.Sprintf("Removed %d HTTPS route(s): %s", len(localRemoved), printable(strings.Join(names, ", "))))
+			}
+			for _, rr := range remoteRemovals {
+				names := make([]string, 0, len(rr.Removed))
+				for _, r := range rr.Removed {
+					names = append(names, r.Name)
+				}
+				lines = append(lines, fmt.Sprintf("Removed %d HTTPS route(s) on %s: %s", len(rr.Removed), printable(rr.Peer), printable(strings.Join(names, ", "))))
+			}
+			payload := map[string]any{
 				"event":    "route_removed",
-				"removed":  removed,
+				"removed":  localRemoved,
 				"revision": cfg.Revision,
-			}, fmt.Sprintf("Removed %d HTTPS route(s): %s", len(removed), printable(strings.Join(names, ", "))))
+			}
+			if len(remoteRemovals) > 0 {
+				payload["remote_removed"] = remoteRemovals
+			}
+			result(payload, strings.Join(lines, "\n"))
 			return nil
 		},
 	}

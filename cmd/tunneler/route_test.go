@@ -306,4 +306,32 @@ func TestRouteCLILocalAndRemotePeerLifecycle(t *testing.T) {
 	if !strings.Contains(stdout, "remote-app") {
 		t.Fatalf("expected remote-app in remove output: %s", stdout)
 	}
+
+	// Re-add and verify removing WITHOUT --on works by short name, full https:// URL, and // URL.
+	for _, removeArg := range []string{
+		"remote-app",
+		"https://remote-app.mac-studio.tunneler",
+		"//remote-app.mac-studio.tunneler",
+	} {
+		_, stderr, status = runCLIWithHome(t, "route", "add", "remote-app", backendPort, "--on", "mac-studio")
+		if status != 0 {
+			t.Fatalf("re-add remote-app failed (status=%d): stderr=%s", status, stderr)
+		}
+		stdout, stderr, status = runCLIWithHome(t, "route", "remove", removeArg)
+		if status != 0 {
+			t.Fatalf("route remove %q without --on failed (status=%d): stderr=%s", removeArg, status, stderr)
+		}
+		if !strings.Contains(stdout, "on mac-studio") || !strings.Contains(stdout, "remote-app") {
+			t.Fatalf("unexpected auto-remote remove output for %q: %s", removeArg, stdout)
+		}
+	}
+
+	// Empty local route list in JSON mode must emit [] rather than null.
+	stdout, stderr, status = runCLIWithHome(t, "route", "list", "--local", "-o", "json")
+	if status != 0 {
+		t.Fatalf("route list --local -o json failed (status=%d): stderr=%s", status, stderr)
+	}
+	if strings.Contains(stdout, `"routes": null`) {
+		t.Fatalf("expected non-null empty routes array in JSON output:\n%s", stdout)
+	}
 }

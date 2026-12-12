@@ -425,9 +425,39 @@ func (s *ConfigStore) UpsertRoute(ctx context.Context, route Route) (Config, boo
 	return cfg, replaced, nil
 }
 
+// NormalizeRouteLookupKey extracts a lowercased route name or hostname from a
+// user-supplied route identifier, stripping optional URL schemes ("https://",
+// "http://", "//"), port numbers, and paths.
+func NormalizeRouteLookupKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "http://"):
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	case strings.HasPrefix(lower, "//"):
+		if u, err := url.Parse("https:" + s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	default:
+		if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+			s = s[:idx]
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+			s = host
+		}
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+
 // RemoveRoutes removes routes matching names (or all routes if removeAll is true).
-// Names may be either the stored route name ("slot2") or the full host
-// ("slot2.clarks-mac-studio.tunneler").
+// Names may be the stored route name ("slot2"), full host
+// ("slot2.clarks-mac-studio.tunneler"), or full URL
+// ("https://slot2.clarks-mac-studio.tunneler").
 func (s *ConfigStore) RemoveRoutes(ctx context.Context, names []string, removeAll bool, peerLabel, domain string) (Config, []Route, error) {
 	lock, err := lockFile(ctx, s.path+".lock")
 	if err != nil {
@@ -455,7 +485,7 @@ func (s *ConfigStore) RemoveRoutes(ctx context.Context, names []string, removeAl
 
 	want := make(map[string]struct{}, len(names))
 	for _, raw := range names {
-		key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		key := NormalizeRouteLookupKey(raw)
 		if key == "" {
 			continue
 		}
