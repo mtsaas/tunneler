@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // auditHandler carries the access trail to the sink that keeps it. A record
@@ -52,4 +56,34 @@ func mustAudit(ctx context.Context, audit *slog.Logger, msg string, args ...any)
 		return fmt.Errorf("%w: %w", errUnaudited, err)
 	}
 	return nil
+}
+
+const maxAuditUserAgentLen = 256
+
+// auditUserAgent returns a sanitized, length-bounded User-Agent value for
+// audit logs. It is client-asserted observability metadata only.
+func auditUserAgent(r *http.Request) string {
+	raw := strings.TrimSpace(r.UserAgent())
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxAuditUserAgentLen))
+	for _, ch := range raw {
+		if ch < 0x20 || ch == 0x7f || !unicode.IsPrint(ch) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(ch) > maxAuditUserAgentLen {
+			break
+		}
+		b.WriteRune(ch)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func userAgentAttr(ua string) slog.Attr {
+	if ua == "" {
+		return slog.Attr{}
+	}
+	return slog.String("user_agent", ua)
 }

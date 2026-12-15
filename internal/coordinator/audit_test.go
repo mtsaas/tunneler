@@ -43,6 +43,7 @@ func TestAuditRecordsShareFields(t *testing.T) {
 	} {
 		req := httptest.NewRequest(call.method, call.path, strings.NewReader(call.body))
 		req.Header.Set("Authorization", "Bearer alice")
+		req.Header.Set("User-Agent", "tunneler-cli/v0.10.0")
 		c.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	}
 
@@ -53,6 +54,11 @@ func TestAuditRecordsShareFields(t *testing.T) {
 	checkAuditFields(t, records)
 	if denied := records[0]; denied["cluster"] != "prod" || denied["target_service"] != "orders" {
 		t.Errorf("a refusal should name what the person asked for: %v", denied)
+	}
+	for _, rec := range records {
+		if got, _ := rec["user_agent"].(string); got != "tunneler-cli/v0.10.0" {
+			t.Errorf("record %q user_agent = %q, want %q", rec["msg"], got, "tunneler-cli/v0.10.0")
+		}
 	}
 }
 

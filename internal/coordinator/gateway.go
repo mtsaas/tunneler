@@ -76,7 +76,7 @@ func (c *Coordinator) handleGateway(w http.ResponseWriter, r *http.Request) {
 	// whether or not the service exists, and so cannot be in the manner of
 	// the service's kind.
 	svc, found := c.hub.service(cluster, name)
-	audit := c.audit.With(auditSubject(id.Username, id.Subject, cluster, name, svc.Kind), "remote", c.remote(r))
+	audit := c.audit.With(auditSubject(id.Username, id.Subject, cluster, name, svc.Kind), "remote", c.remote(r), userAgentAttr(auditUserAgent(r)))
 	var roles []string
 	allowed := found && kinds[svc.Kind].gateway != nil
 	if allowed {

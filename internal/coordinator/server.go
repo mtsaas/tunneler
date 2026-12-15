@@ -194,7 +194,7 @@ func (c *Coordinator) handleForgetCluster(w http.ResponseWriter, r *http.Request
 		return
 	}
 	c.audit.Info("cluster name released; the next issuer to present it will bind it",
-		auditSubject(id.Username, id.Subject, name, "", ""))
+		auditSubject(id.Username, id.Subject, name, "", ""), userAgentAttr(auditUserAgent(r)))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -290,7 +290,7 @@ func (c *Coordinator) handleCreateSession(w http.ResponseWriter, r *http.Request
 		// gateway does.
 		c.audit.Warn("access denied: selector matches no service the user's grants reach",
 			auditSubject(id.Username, id.Subject, req.Selector["cluster"], req.Selector["name"], req.Selector["kind"]),
-			"groups", id.Groups, "selector", req.Selector)
+			"groups", id.Groups, "selector", req.Selector, userAgentAttr(auditUserAgent(r)))
 		msg := "no service you have access to matches that selector"
 		if len(id.Groups) == 0 {
 			msg += "; your login carries no groups, so only a grant naming you directly could apply (see: tunneler auth status)"
@@ -319,7 +319,7 @@ func (c *Coordinator) handleCreateSession(w http.ResponseWriter, r *http.Request
 	}
 	roles, _ := c.config().access(id, svc.Labels)
 
-	s, err := c.createSession(r.Context(), id, cluster, svc, roles)
+	s, err := c.createSession(r.Context(), id, cluster, svc, roles, auditUserAgent(r))
 	if errors.Is(err, errUnaudited) {
 		// The sink's own error is for the operator, who has it on the log.
 		writeError(w, http.StatusServiceUnavailable, errUnaudited.Error())
@@ -407,7 +407,7 @@ func (c *Coordinator) handleConnect(w http.ResponseWriter, r *http.Request, id *
 	if err != nil {
 		return
 	}
-	c.serveSession(r.Context(), s, conn, c.remote(r), target)
+	c.serveSession(r.Context(), s, conn, c.remote(r), auditUserAgent(r), target)
 }
 
 func redisProxyTarget(r *http.Request, nodes []api.RedisNode) (proxyConnection, error) {

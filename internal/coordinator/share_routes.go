@@ -1,21 +1,15 @@
 package coordinator
 
-import "net/url"
+import "github.com/mtsaas/tunneler/internal/coordclient"
 
 const (
-	routeShareCreate      = "POST /v1/shares"
-	routeShareList        = "GET /v1/shares"
-	routeShareGet         = "GET /v1/shares/{id}"
-	routeShareStop        = "DELETE /v1/shares/{id}"
-	routeShareOperation   = "GET /v1/share-operations/{requestID}"
-	routeShareRenew       = "POST /v1/shares/{id}/renew"
-	routePublisherControl = "GET /v1/shares/{id}/control"
-	routePublisherData    = "GET /v1/shares/{id}/data"
-	routePublisherResult  = "POST /v1/shares/{id}/result"
-	pathShares            = "/v1/shares"
+	routeShareCreate      = coordclient.RouteShareCreate
+	routeShareList        = coordclient.RouteShareList
+	routeShareGet         = coordclient.RouteShareGet
+	routeShareStop        = coordclient.RouteShareStop
+	routeShareOperation   = coordclient.RouteShareOperation
+	routeShareRenew       = coordclient.RouteShareRenew
+	routePublisherControl = coordclient.RoutePublisherControl
+	routePublisherData    = coordclient.RoutePublisherData
+	routePublisherResult  = coordclient.RoutePublisherResult
 )
-
-func pathShare(id string) string { return pathShares + "/" + url.PathEscape(id) }
-func pathShareOperation(requestID string) string {
-	return "/v1/share-operations/" + url.PathEscape(requestID)
-}

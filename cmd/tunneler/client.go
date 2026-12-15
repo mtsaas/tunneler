@@ -3,22 +3,20 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
 	"github.com/mtsaas/tunneler/internal/authpeer"
+	"github.com/mtsaas/tunneler/internal/clientauth"
 	"github.com/mtsaas/tunneler/internal/coordinator"
+	"github.com/mtsaas/tunneler/internal/version"
 )
 
 // client talks to the coordinator using the state saved by earlier commands:
@@ -35,12 +33,16 @@ type client struct {
 
 // loadClient reads the saved state. A missing file is not an error.
 func loadClient() (*client, error) {
-	dir, err := os.UserConfigDir()
+	path, err := clientauth.DefaultStatePath()
 	if err != nil {
 		return nil, err
 	}
-	c := &client{path: filepath.Join(dir, "tunneler", "config.json")}
-	c.Client = &coordinator.Client{Token: c.token, HTTP: &http.Client{Transport: logTransport{}}}
+	c := &client{path: path}
+	c.Client = &coordinator.Client{
+		Token:     c.token,
+		HTTP:      &http.Client{Transport: logTransport{}},
+		UserAgent: "tunneler-cli/" + version.Token(),
+	}
 	defer func() { c.Server = c.state.Server }()
 	c.state, err = readAuthState(c.path)
 	if err != nil {
@@ -72,35 +74,17 @@ func (logTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // issuer, as the app registration clientID. Codes and the refresh token
 // cross the URLs it names, so they must all be https.
 func oauth(ctx context.Context, issuer, clientID string) (*oauth2.Config, error) {
-	log.Debug("discovering identity provider", "issuer", issuer, "client_id", clientID)
-	if !strings.HasPrefix(issuer, "https://") {
-		return nil, fmt.Errorf("the identity provider must be an https:// URL, not %q", issuer)
-	}
-	provider, err := oidc.NewProvider(ctx, issuer)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := provider.Endpoint()
-	for _, u := range []string{endpoint.AuthURL, endpoint.DeviceAuthURL, endpoint.TokenURL} {
-		if u != "" && !strings.HasPrefix(u, "https://") {
-			return nil, fmt.Errorf("the identity provider's endpoints must be https:// URLs, not %q", u)
-		}
-	}
-	// The coordinator reads only the ID token, for which profile gives the
-	// person's name, and offline_access yields a refresh token. The scopes
-	// are fixed here so that a coordinator cannot have people consent to
-	// more.
-	return &oauth2.Config{ClientID: clientID, Endpoint: endpoint, Scopes: []string{"openid", "profile", "offline_access"}}, nil
+	return clientauth.OAuthConfig(ctx, issuer, clientID, nil, log)
 }
 
 // errProviderChanged is why a login is dropped when the coordinator names
 // an identity provider other than the one that the login was made with.
-var errProviderChanged = errors.New("the coordinator's identity provider has changed")
+var errProviderChanged = clientauth.ErrProviderChanged
 
 const (
-	localTokenRefreshWindow = time.Minute
-	peerTokenRefreshWindow  = 5 * time.Minute
-	peerTokenHardFloor      = time.Minute
+	localTokenRefreshWindow = clientauth.LocalTokenRefreshWindow
+	peerTokenRefreshWindow  = clientauth.PeerTokenRefreshWindow
+	peerTokenHardFloor      = clientauth.PeerTokenHardFloor
 )
 
 // token returns a current ID token, refreshing and saving it if necessary.
@@ -263,21 +247,7 @@ func (c *client) refreshViaPeer(ctx context.Context, state authState) (string, e
 // jwtExpiry returns the exp claim of a JWT, or the zero time if there is
 // none. The token is not verified; that is the coordinator's job.
 func jwtExpiry(token string) time.Time {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return time.Time{}
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return time.Time{}
-	}
-	var claims struct {
-		Exp int64 `json:"exp"`
-	}
-	if json.Unmarshal(payload, &claims) != nil || claims.Exp == 0 {
-		return time.Time{}
-	}
-	return time.Unix(claims.Exp, 0)
+	return clientauth.JWTExpiry(token)
 }
 
 // authed loads the client and makes sure that it has a current login, so

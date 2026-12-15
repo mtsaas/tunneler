@@ -17,6 +17,7 @@ import (
 
 	"github.com/mtsaas/tunneler/internal/api"
 	"github.com/mtsaas/tunneler/internal/authpeer"
+	"github.com/mtsaas/tunneler/internal/clientauth"
 )
 
 // outputJSON is set by --output json. Every command then writes its result
@@ -57,14 +58,14 @@ const (
 type usageError struct{ error }
 
 // errNotLoggedIn marks errors that "tunneler auth login" resolves.
-var errNotLoggedIn = errors.New("not logged in")
+var errNotLoggedIn = clientauth.ErrNotLoggedIn
 
 // errPeerAuth marks auth failures from a remote auth peer so authed() does not
 // fall back to local browser or device-code sign-in on an unenrolled machine.
-var errPeerAuth = errors.New("auth peer")
+var errPeerAuth = clientauth.ErrPeerAuth
 
 // errPeerUnavailable marks a paired auth peer that cannot be reached right now.
-var errPeerUnavailable = errors.New("auth peer unavailable")
+var errPeerUnavailable = clientauth.ErrPeerUnavailable
 
 // peerError attaches structured peer metadata to an auth error so scripts and
 // LLMs using --output json can tell which machine needs action without parsing
