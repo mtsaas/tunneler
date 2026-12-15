@@ -26,6 +26,7 @@ type connectOptions struct {
 var connectors = map[string]func(ctx context.Context, c *client, cluster string, svc api.Service, opts connectOptions) error{
 	"postgres":   connectSession,
 	"redis":      connectSession,
+	"tcp":        connectSession,
 	"kubernetes": connectKubernetes,
 }
 
@@ -48,6 +49,10 @@ redis: creates a temporary Redis ACL user and opens a local port. For Redis
 Cluster, it opens one port per node and translates cluster redirects to those
 ports. Ctrl-C revokes the user.
 
+tcp: opens a local port forwarded to a private TCP service in the cluster.
+Ctrl-C disconnects and revokes the session. The port for a service is the
+same every time.
+
 kubernetes: adds a context to your kubeconfig, and exits. kubectl and other
 tools then reach the cluster through the coordinator, as you. The context
 holds no credential; kubectl gets your login from tunneler when it needs it.
@@ -69,6 +74,7 @@ Everything you do is logged with your identity.`,
 After "--": a command to run. See "tunneler help environment".`,
 			helpJSON: `postgres:   {"event": "listening", "host", "port", "url", "session", "notice"}
 redis:      {"event": "listening", "host", "port", "url", "session", "notice"}
+tcp:        {"event": "listening", "host", "port", "url", "session", "notice"}
 kubernetes: {"event": "configured", "context", "kubeconfig", "server", "notice"}
 With -- COMMAND, stdout belongs to COMMAND and has no tunneler JSON wrapper.`,
 		},
@@ -76,6 +82,7 @@ With -- COMMAND, stdout belongs to COMMAND and has no tunneler JSON wrapper.`,
 $ tunneler connect cluster=prod name=shop/postgres -- psql -X -v ON_ERROR_STOP=1 -P pager=off
 $ tunneler connect cluster=prod name=shop/postgres -- psql -X -v ON_ERROR_STOP=1 -P pager=off -f batch.sql
 $ tunneler connect cluster=prod kind=redis -- redis-cli
+$ tunneler connect cluster=prod kind=tcp
 $ tunneler connect cluster=prod kind=kubernetes
 $ tunneler connect cluster=prod kind=kubernetes -- kubectl get pods
 $ tunneler connect`,
@@ -100,7 +107,7 @@ $ tunneler connect`,
 	}
 	cmd.Flags().StringVar(&cluster, "cluster", "", "Same as the label cluster=NAME")
 	cmd.Flags().StringVar(&name, "service", "", "Same as the label name=NAME")
-	cmd.Flags().IntVar(&opts.port, "port", 0, "postgres or redis: local port to listen on (default: fixed per service)")
+	cmd.Flags().IntVar(&opts.port, "port", 0, "postgres, redis, or tcp: local port to listen on (default: fixed per service)")
 	cmd.Flags().StringVar(&opts.context, "context", "", "kubernetes: name of the context (default: tunneler-CLUSTER)")
 	cmd.Flags().BoolVar(&use, "use", true, "kubernetes: make the context current")
 	return cmd

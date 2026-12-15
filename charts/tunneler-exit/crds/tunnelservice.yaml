@@ -50,18 +50,54 @@ spec:
                   message: postgres and redis services need credentials
                 - rule: "self.kind != 'kubernetes' || !has(self.credentials)"
                   message: a kubernetes service takes no credentials; the exit node uses its own service account
+                - rule: "self.kind != 'tcp' || !has(self.credentials)"
+                  message: a tcp service takes no credentials
                 - rule: "self.kind != 'redis' || has(self.redis)"
                   message: a redis service needs ACL profiles and topology configuration
+                - rule: "self.kind != 'tcp' || has(self.tcp)"
+                  message: a tcp service needs spec.tcp.service
+                - rule: "self.kind == 'tcp' || !has(self.tcp)"
+                  message: spec.tcp is only valid for kind tcp
               properties:
                 kind:
                   description: >-
                     postgres: a database, reached with "tunneler connect".
                     redis: Redis standalone, Sentinel, or Cluster, reached with
                     "tunneler connect".
+                    tcp: a private TCP service in this namespace, reached with
+                    "tunneler connect".
                     kubernetes: this cluster's API, reached with kubectl after
                     "tunneler kube config".
                   type: string
-                  enum: [postgres, redis, kubernetes]
+                  enum: [postgres, redis, tcp, kubernetes]
+                tcp:
+                  description: >-
+                    Target Kubernetes Service for a tcp TunnelService, scoped
+                    to this TunnelService's namespace.
+                  type: object
+                  required: [service]
+                  properties:
+                    service:
+                      description: >-
+                        A Kubernetes Service in this TunnelService's namespace.
+                        The exit node connects to
+                        <name>.<namespace>.svc.cluster.local:<port>.
+                      type: object
+                      required: [name, port]
+                      properties:
+                        name:
+                          description: >-
+                            Kubernetes Service name in this namespace (RFC 1035
+                            DNS label; no dots, slashes, or IP literals).
+                          type: string
+                          minLength: 1
+                          maxLength: 63
+                          pattern: "^[a-z]([-a-z0-9]*[a-z0-9])?$"
+                        port:
+                          description: TCP port on the Kubernetes Service.
+                          type: integer
+                          minimum: 1
+                          maximum: 65535
                 redis:
                   type: object
                   required: [aclProfiles]
@@ -155,7 +191,7 @@ spec:
                   description: >-
                     What the coordinator may grant a user here: database roles
                     for postgres, ACL profile names for redis, or groups to
-                    impersonate for kubernetes.
+                    impersonate for kubernetes. Unused by tcp.
                   type: array
                   items: {type: string}
                 labels:

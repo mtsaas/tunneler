@@ -25,6 +25,7 @@ import (
 	"github.com/mtsaas/tunneler/internal/coordinator"
 	"github.com/mtsaas/tunneler/internal/kube"
 	"github.com/mtsaas/tunneler/internal/redis"
+	"github.com/mtsaas/tunneler/internal/tcp"
 	"github.com/mtsaas/tunneler/internal/tunnel"
 )
 
@@ -51,6 +52,7 @@ type ServiceConfig struct {
 	// right.
 	Kubernetes kube.Config  `json:"kubernetes,omitzero"`
 	Redis      redis.Config `json:"redis,omitzero"`
+	TCP        tcp.Config   `json:"tcp,omitzero"`
 	// Labels are what grants match and what users select services by. The
 	// labels "cluster", "kind" and "name" are attached automatically.
 	Labels map[string]string `json:"labels"`
@@ -58,6 +60,9 @@ type ServiceConfig struct {
 	// for postgres, groups to impersonate for kubernetes. Anything else is
 	// refused, which bounds what a compromised coordinator can give itself.
 	Roles []string `json:"roles"`
+	// namespace is set from a TunnelService's metadata.namespace to scope
+	// namespace-bound targets such as tcp.
+	namespace string
 	// untrusted marks a service defined by a TunnelService, in any
 	// namespace, rather than by the operator's file. Whoever can create one
 	// may have written its DSN, so nothing from the exit node's environment

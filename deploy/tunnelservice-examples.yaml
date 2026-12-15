@@ -44,3 +44,22 @@ spec:
   labels:
     environment: acme
     lifecycle: persistent
+---
+# A private ClusterIP TCP service in the same namespace. The exit node connects
+# to internal-api.platform-acme.svc.cluster.local:8443 without credentials or
+# account provisioning. Advertised as platform-acme/internal-api.
+apiVersion: tunneler.marconet.com/v1alpha1
+kind: TunnelService
+metadata:
+  name: internal-api
+  namespace: platform-acme
+spec:
+  kind: tcp
+  tcp:
+    service:
+      name: internal-api
+      port: 8443
+  labels:
+    environment: acme
+    lifecycle: persistent
+

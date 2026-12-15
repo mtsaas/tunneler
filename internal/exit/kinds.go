@@ -10,6 +10,7 @@ import (
 	"github.com/mtsaas/tunneler/internal/kube"
 	"github.com/mtsaas/tunneler/internal/postgres"
 	"github.com/mtsaas/tunneler/internal/redis"
+	"github.com/mtsaas/tunneler/internal/tcp"
 )
 
 // A backend is one service, of some kind, as the exit node reaches it from
@@ -70,6 +71,15 @@ var kinds = map[string]func(ServiceConfig) (backend, error){
 		}
 		server, err := redis.NewServerWithSentinelDSN(sc.DSN, sc.Redis, sc.SentinelDSN)
 		return redisBackend{server}, err
+	},
+	"tcp": func(sc ServiceConfig) (backend, error) {
+		if sc.DSN != "" || sc.SentinelDSN != "" {
+			return nil, errors.New("a tcp service takes no credentials")
+		}
+		if sc.untrusted {
+			return tcp.NewNamespaceServer(sc.namespace, sc.TCP)
+		}
+		return tcp.NewServer(sc.TCP)
 	},
 	"kubernetes": func(sc ServiceConfig) (backend, error) {
 		if sc.DSN != "" {

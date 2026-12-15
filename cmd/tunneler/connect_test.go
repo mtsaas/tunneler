@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,9 @@ import (
 	"time"
 
 	"github.com/mtsaas/tunneler/internal/api"
+	"github.com/mtsaas/tunneler/internal/coordinator"
+	"github.com/mtsaas/tunneler/internal/exit"
+	"github.com/mtsaas/tunneler/internal/tcp"
 )
 
 func TestListenStable(t *testing.T) {
@@ -181,5 +186,145 @@ func TestRedisCLICommand(t *testing.T) {
 	s := &api.Session{Kind: "redis", Username: "tnl_test", Password: "secret", Database: "0"}
 	if err := runSessionCommand(context.Background(), []string{"redis-cli", "-e", "PING"}, s, addr); err != nil {
 		t.Fatalf("redis-cli did not authenticate as the temporary user: %v", err)
+	}
+}
+
+func TestTCPSessionHelpersAndCommandEnv(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+	s := &api.Session{Kind: "tcp", Owner: "alice@example.com"}
+
+	if got, want := sessionURL(s, addr), "tcp://127.0.0.1:54321"; got != want {
+		t.Errorf("sessionURL = %q, want %q", got, want)
+	}
+	if got := auditNotice(s); !strings.Contains(got, "Connections are logged") || !strings.Contains(got, "alice@example.com") {
+		t.Errorf("auditNotice = %q", got)
+	}
+
+	out := filepath.Join(t.TempDir(), "env")
+	err := runSessionCommand(context.Background(),
+		[]string{"sh", "-c", `echo "$TUNNELER_HOST $TUNNELER_PORT $TUNNELER_ADDR ${PGHOST:-unset} ${DATABASE_URL:-unset}" > ` + out}, s, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(out)
+	want := "127.0.0.1 54321 127.0.0.1:54321 unset unset"
+	if strings.TrimSpace(string(got)) != want {
+		t.Errorf("tcp environment = %q\nwant              %q", got, want)
+	}
+}
+
+func TestConnectTCPHelperProcess(t *testing.T) {
+	if os.Getenv("TUNNELER_TCP_HELPER") != "1" {
+		return
+	}
+	addr := os.Getenv("TUNNELER_ADDR")
+	if addr == "" || addr != net.JoinHostPort(os.Getenv("TUNNELER_HOST"), os.Getenv("TUNNELER_PORT")) {
+		t.Fatalf("unexpected env: HOST=%q PORT=%q ADDR=%q",
+			os.Getenv("TUNNELER_HOST"), os.Getenv("TUNNELER_PORT"), addr)
+	}
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	msg := "ping-over-tunneler-tcp"
+	if _, err := io.WriteString(conn, msg); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("TUNNELER_TCP_HELPER_OUT"), buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectTCPCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Private TCP echo backend.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+
+	cfg := &coordinator.Config{
+		Database:         filepath.Join(t.TempDir(), "tunneler.db"),
+		SessionTTL:       coordinator.Duration(time.Hour),
+		InsecureExitAuth: true,
+		Grants: []coordinator.Grant{
+			{User: "alice@example.com", Labels: map[string]string{"cluster": "dev", "kind": "tcp"}},
+		},
+	}
+	auth := func(_ context.Context, _ string) (*coordinator.Identity, error) {
+		return &coordinator.Identity{Subject: "1", Username: "alice@example.com"}, nil
+	}
+	discard := slog.New(slog.DiscardHandler)
+	c, err := coordinator.New(cfg, auth, discard, slog.DiscardHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	srv := httptest.NewServer(c.Handler())
+	defer srv.Close()
+
+	exitCfg := filepath.Join(t.TempDir(), "exit.json")
+	data, _ := json.Marshal(exit.Config{Services: []exit.ServiceConfig{
+		{Name: "app/private-gw", Kind: "tcp", TCP: tcp.Config{Address: ln.Addr().String()}},
+	}})
+	if err := os.WriteFile(exitCfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agent := &exit.Agent{Server: srv.URL, Cluster: "dev", Log: discard}
+	if err := agent.LoadConfig(exitCfg); err != nil {
+		t.Fatal(err)
+	}
+	agentCtx, stopAgent := context.WithCancel(ctx)
+	defer stopAgent()
+	go agent.Run(agentCtx)
+
+	client := &coordinator.Client{Server: srv.URL, Token: func(context.Context) (string, error) { return "tok", nil }}
+	for ctx.Err() == nil {
+		clusters, err := client.Services(ctx)
+		if err == nil && len(clusters) == 1 && len(clusters[0].Services) == 1 && clusters[0].Services[0].Ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	outFile := filepath.Join(t.TempDir(), "echo.txt")
+	t.Setenv("TUNNELER_TCP_HELPER", "1")
+	t.Setenv("TUNNELER_TCP_HELPER_OUT", outFile)
+	_, stderr, status := cli(t, srv.URL, "connect", "cluster=dev", "kind=tcp", "--", os.Args[0], "-test.run=^TestConnectTCPHelperProcess$")
+	if status != 0 {
+		t.Fatalf("tunneler connect kind=tcp -- helper failed: status=%d stderr=%q", status, stderr)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ping-over-tunneler-tcp" {
+		t.Fatalf("echoed payload = %q, want %q", got, "ping-over-tunneler-tcp")
+	}
+
+	// Session was revoked when the command exited.
+	sessions, err := client.Sessions(ctx)
+	if err != nil || len(sessions) != 0 {
+		t.Errorf("sessions after connect -- cmd exit = %+v, %v; want none", sessions, err)
 	}
 }

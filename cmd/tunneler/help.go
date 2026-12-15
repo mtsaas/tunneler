@@ -168,6 +168,15 @@ as libpq and most Postgres tools read it.
 
 DATABASE_URL: the same connection as a URL.
 
+For a redis service:
+
+REDIS_URL, REDISCLI_AUTH: the connection URL and temporary ACL password.
+
+For a tcp service:
+
+TUNNELER_HOST, TUNNELER_PORT, TUNNELER_ADDR: the local loopback endpoint
+forwarding to the private TCP service.
+
 For a kubernetes service:
 
 KUBECONFIG: a kubeconfig holding one context, for the cluster. The file is
@@ -203,7 +212,7 @@ cleanup_pending. See "tunneler help exit-codes".
 name=SERVICE to the selector and try again.
 
 "tunneler connect" writes one object once the service can be used.
-For postgres, once it accepts connections:
+For postgres, redis, and tcp, once it accepts connections:
   {"event": "listening", "host", "port", "url", "session", "notice"}
 and it then reports connections to stderr, one JSON object per line.
 For kubernetes, once the kubeconfig context is written, and it exits:
@@ -241,7 +250,7 @@ process open or pass it a SQL file to avoid a new session for each query.`),
 
 Every service has these labels, besides those its owners gave it:
 - cluster: the cluster it runs in
-- kind: postgres or kubernetes
+- kind: postgres, redis, tcp, or kubernetes
 - name: its name, unique in its cluster
 - namespace: for services registered in Kubernetes
 
