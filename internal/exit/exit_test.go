@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mtsaas/tunneler/internal/api"
+	"github.com/mtsaas/tunneler/internal/tcp"
 	"github.com/mtsaas/tunneler/internal/tunnel"
 )
 
@@ -82,5 +83,30 @@ func TestHelloKeepsLaterServicesWhenFrameFills(t *testing.T) {
 	}
 	if len(sent.Services) == 0 || len(sent.Services) >= len(services) || sent.Services[len(sent.Services)-1].Name != "healthy" {
 		t.Fatalf("later healthy service was crowded out: %d services", len(sent.Services))
+	}
+}
+
+func TestTCPServiceRejectsAccountOps(t *testing.T) {
+	svc, err := newService(ServiceConfig{
+		Name:      "gw",
+		Kind:      "tcp",
+		namespace: "team-a",
+		untrusted: true,
+		TCP:       tcp.Config{Service: &tcp.ServiceTarget{Name: "private-gw", Port: 8443}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := &Agent{Log: log}
+	for _, op := range []string{api.OpCreateRole, api.OpDropRole} {
+		_, err := a.do(context.Background(), svc, api.ExitRequest{
+			Op:      op,
+			Service: "gw",
+			Role:    &api.Role{Name: "tnl_test"},
+		}, log)
+		if err == nil || !strings.Contains(err.Error(), "have no accounts to manage") {
+			t.Errorf("op %q: err = %v; want accounts unsupported error", op, err)
+		}
 	}
 }

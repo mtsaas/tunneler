@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"text/tabwriter"
@@ -31,7 +32,7 @@ func sessionsListCmd() *cobra.Command {
 			fmt.Fprintln(w, "ID\tOWNER\tCLUSTER\tSERVICE\tACCOUNT\tEXPIRES")
 			for _, s := range sessions {
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", printable(s.ID), printable(s.Owner), printable(s.Cluster),
-					printable(s.Service), printable(s.Username), s.ExpiresAt.Local().Format(time.DateTime))
+					printable(s.Service), cmp.Or(printable(s.Username), "-"), s.ExpiresAt.Local().Format(time.DateTime))
 			}
 			return w.Flush()
 		},

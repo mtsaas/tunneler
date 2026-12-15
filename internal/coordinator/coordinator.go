@@ -255,17 +255,24 @@ func (s *session) attrs() slog.Attr {
 	)
 }
 
-// createSession has an exit node provision an account for id on svc, and
-// returns the session including its password.
+// createSession opens a session for id on svc, provisioning a temporary
+// account on the exit node when the service's kind uses accounts, and returns
+// the session (including its password when an account was provisioned).
 func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster string, svc api.Service, roles []string) (*api.Session, error) {
-	if kinds[svc.Kind].proxy == nil {
+	k := kinds[svc.Kind]
+	if k.proxy == nil {
 		return nil, fmt.Errorf("this coordinator cannot open sessions on services of kind %q", svc.Kind)
 	}
 	ttl := time.Duration(c.config().SessionTTL)
 	expiresAt := time.Now().Add(ttl).Truncate(time.Second)
-	username := roleName(id.Username)
-	if svc.Kind == "redis" {
-		username = redisRoleName(id.Username, expiresAt)
+	var username string
+	if k.accounts {
+		username = roleName(id.Username)
+		if svc.Kind == "redis" {
+			username = redisRoleName(id.Username, expiresAt)
+		}
+	} else {
+		roles = nil
 	}
 	s := &session{
 		info: api.Session{
@@ -290,24 +297,27 @@ func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster s
 	if err := c.store.insert(s); err != nil {
 		return nil, err
 	}
-	password := rand.Text()
-	_, err := c.hub.call(ctx, cluster, api.ExitRequest{
-		Op:      api.OpCreateRole,
-		Service: svc.Name,
-		Role:    &api.Role{Name: s.info.Username, Password: password, ValidUntil: s.info.ExpiresAt, MemberOf: roles},
-	})
-	if err != nil {
-		if err := c.store.delete(s.info.ID); err != nil {
-			c.log.Error("deleting session", s.attrs(), "err", err)
+	var password string
+	if k.accounts {
+		password = rand.Text()
+		_, err := c.hub.call(ctx, cluster, api.ExitRequest{
+			Op:      api.OpCreateRole,
+			Service: svc.Name,
+			Role:    &api.Role{Name: s.info.Username, Password: password, ValidUntil: s.info.ExpiresAt, MemberOf: roles},
+		})
+		if err != nil {
+			if err := c.store.delete(s.info.ID); err != nil {
+				c.log.Error("deleting session", s.attrs(), "err", err)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 
 	c.mu.Lock()
 	c.sessions[s.info.ID] = s
 	s.expiry = time.AfterFunc(ttl, func() { c.revoke(s.info.ID, "expired") })
 	c.mu.Unlock()
-	// The person gets the password only once the session is on the trail.
+	// The person gets the session only once it is on the trail.
 	if err := mustAudit(ctx, c.audit, "session created", s.attrs(), "roles", roles, "expires_at", s.info.ExpiresAt); err != nil {
 		c.revoke(s.info.ID, "the audit trail could not record it")
 		return nil, err
@@ -318,8 +328,8 @@ func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster s
 	return &info, nil
 }
 
-// revoke ends a session: its connections are closed and its account dropped.
-// It reports whether the session existed.
+// revoke ends a session: its connections are closed and, when its kind uses
+// accounts, its account is dropped. It reports whether the session existed.
 func (c *Coordinator) revoke(id, reason string) bool {
 	c.mu.Lock()
 	s, ok := c.sessions[id]
@@ -332,16 +342,18 @@ func (c *Coordinator) revoke(id, reason string) bool {
 	s.end(reason)
 	c.audit.Info("session revoked", s.attrs(), "reason", reason)
 
-	if err := c.dropAccount(s); err != nil {
-		// Keep the session on record as a pending drop, to be retried when an
-		// exit node for its cluster next connects. Until then the account is
-		// unreachable through the tunnel, and Postgres refuses it after its
-		// VALID UNTIL regardless.
-		c.log.Warn("could not drop the session's account; will retry when the cluster's exit node reconnects", s.attrs(), "err", err)
-		if err := c.store.markRevoked(id); err != nil {
-			c.log.Error("recording pending drop", s.attrs(), "err", err)
+	if kinds[s.info.Kind].accounts {
+		if err := c.dropAccount(s); err != nil {
+			// Keep the session on record as a pending drop, to be retried when an
+			// exit node for its cluster next connects. Until then the account is
+			// unreachable through the tunnel, and Postgres refuses it after its
+			// VALID UNTIL regardless.
+			c.log.Warn("could not drop the session's account; will retry when the cluster's exit node reconnects", s.attrs(), "err", err)
+			if err := c.store.markRevoked(id); err != nil {
+				c.log.Error("recording pending drop", s.attrs(), "err", err)
+			}
+			return true
 		}
-		return true
 	}
 	if err := c.store.delete(id); err != nil {
 		c.log.Error("deleting session", s.attrs(), "err", err)
@@ -371,6 +383,12 @@ func (c *Coordinator) retryDrops(cluster string) {
 	}
 	for _, s := range sessions {
 		if !s.revoked || s.info.Cluster != cluster {
+			continue
+		}
+		if !kinds[s.info.Kind].accounts {
+			if err := c.store.delete(s.info.ID); err != nil {
+				c.log.Error("deleting session", s.attrs(), "err", err)
+			}
 			continue
 		}
 		if err := c.dropAccount(s); err != nil {

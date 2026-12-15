@@ -62,7 +62,11 @@ func connectSession(ctx context.Context, c *client, cluster string, svc api.Serv
 	if err != nil {
 		return err
 	}
-	log.Info(fmt.Sprintf("Access granted to %s/%s: temporary account %s is provisioned.", s.Cluster, s.Service, s.Username), "session", s.ID)
+	if s.Username != "" {
+		log.Info(fmt.Sprintf("Access granted to %s/%s: temporary account %s is provisioned.", s.Cluster, s.Service, s.Username), "session", s.ID)
+	} else {
+		log.Info(fmt.Sprintf("Access granted to %s/%s.", s.Cluster, s.Service), "session", s.ID)
+	}
 	var ended atomic.Bool
 	defer func() {
 		// ctx is probably cancelled, by Ctrl-C.
@@ -171,12 +175,19 @@ func listenStable(s *api.Session) (net.Listener, error) {
 func runSessionCommand(ctx context.Context, command []string, s *api.Session, addr *net.TCPAddr) error {
 	child := exec.CommandContext(ctx, command[0], sessionCommandArgs(command, s, addr)...)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if s.Kind == "redis" {
+	switch s.Kind {
+	case "redis":
 		child.Env = append(os.Environ(),
 			"REDIS_URL="+sessionURL(s, addr),
 			"REDISCLI_AUTH="+s.Password,
 		)
-	} else {
+	case "tcp":
+		child.Env = append(os.Environ(),
+			"TUNNELER_HOST="+addr.IP.String(),
+			fmt.Sprintf("TUNNELER_PORT=%d", addr.Port),
+			"TUNNELER_ADDR="+addr.String(),
+		)
+	default:
 		child.Env = append(os.Environ(),
 			"PGHOST="+addr.IP.String(),
 			fmt.Sprintf("PGPORT=%d", addr.Port),
@@ -269,10 +280,14 @@ func (c *client) forwardNode(ctx context.Context, local net.Conn, sessionID, nod
 // auditNotice tells the person, every time a session starts, that what they
 // do in it is recorded under their name.
 func auditNotice(s *api.Session) string {
-	if s.Kind == "redis" {
+	switch s.Kind {
+	case "redis":
 		return fmt.Sprintf("NOTICE: This session is audited. Every command you run is logged with your identity (%s).", printable(s.Owner))
+	case "tcp":
+		return fmt.Sprintf("NOTICE: This session is audited. Connections are logged with your identity (%s).", printable(s.Owner))
+	default:
+		return fmt.Sprintf("NOTICE: This session is audited. Every query you run is logged with your identity (%s).", printable(s.Owner))
 	}
-	return fmt.Sprintf("NOTICE: This session is audited. Every query you run is logged with your identity (%s).", printable(s.Owner))
 }
 
 // printSession writes what a client program needs in order to connect. The
@@ -283,41 +298,52 @@ func printSession(s *api.Session, addr *net.TCPAddr) {
 	if s.Database != "" {
 		fmt.Printf("  Database:  %s\n", printable(s.Database))
 	}
-	fmt.Printf("  User:      %s\n  Password:  %s\n  Expires:   %s\n",
-		printable(s.Username), printable(s.Password), s.ExpiresAt.Local().Format(time.DateTime))
+	if s.Username != "" {
+		fmt.Printf("  User:      %s\n  Password:  %s\n", printable(s.Username), printable(s.Password))
+	}
+	fmt.Printf("  Expires:   %s\n", s.ExpiresAt.Local().Format(time.DateTime))
 
-	if s.Kind == "postgres" {
+	switch s.Kind {
+	case "postgres":
 		dsn := sessionURL(s, addr)
 		fmt.Printf("\n  URL:       %s\n  psql:      psql '%s'\n", dsn, dsn)
-	}
-	if s.Kind == "redis" {
+	case "redis":
 		dsn := sessionURL(s, addr)
 		fmt.Printf("\n  URL:       %s\n  redis-cli: redis-cli -u '%s'", dsn, dsn)
 		if s.RedisMode == "cluster" {
 			fmt.Print(" -c")
 		}
 		fmt.Println()
+	case "tcp":
+		fmt.Printf("\n  Address:   %s\n", addr.String())
 	}
 	fmt.Println()
 }
 
 // sessionURL returns the connection URL for the session's local endpoint.
 func sessionURL(s *api.Session, addr *net.TCPAddr) string {
-	if s.Kind == "redis" {
+	switch s.Kind {
+	case "redis":
 		return (&url.URL{
 			Scheme: "redis",
 			User:   url.UserPassword(s.Username, s.Password),
 			Host:   addr.String(),
 			Path:   "/" + s.Database,
 		}).String()
+	case "tcp":
+		return (&url.URL{
+			Scheme: "tcp",
+			Host:   addr.String(),
+		}).String()
+	default:
+		u := url.URL{
+			Scheme: s.Kind,
+			User:   url.UserPassword(s.Username, s.Password),
+			Host:   addr.String(),
+			Path:   "/" + s.Database,
+			// The hop to the coordinator is TLS; the loopback hop has no need.
+			RawQuery: "sslmode=disable",
+		}
+		return u.String()
 	}
-	u := url.URL{
-		Scheme: s.Kind,
-		User:   url.UserPassword(s.Username, s.Password),
-		Host:   addr.String(),
-		Path:   "/" + s.Database,
-		// The hop to the coordinator is TLS; the loopback hop has no need.
-		RawQuery: "sslmode=disable",
-	}
-	return u.String()
 }

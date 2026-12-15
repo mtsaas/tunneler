@@ -528,3 +528,92 @@ func TestDiscoveryNamesAreDistinct(t *testing.T) {
 		t.Errorf("namespace of each service's resource = %v, want %v", got(), want)
 	}
 }
+
+func TestDiscoveryTCP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{TunnelServiceGVR: "TunnelServiceList"})
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	agent := &Agent{Log: log}
+	d := &Discovery{Agent: agent, Namespace: "tunneler", Dynamic: dyn, Clients: k8sfake.NewSimpleClientset(), Log: log}
+	go d.Run(ctx)
+
+	create := func(ns, name string, spec map[string]any) {
+		t.Helper()
+		if _, err := dyn.Resource(TunnelServiceGVR).Namespace(ns).Create(ctx, tunnelService(ns, name, spec), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invalid := func(ns, name, why string) {
+		t.Helper()
+		waitFor(t, ctx, func() bool {
+			c := condition(t, ctx, dyn, ns, name)
+			return c != nil && c.Reason == "InvalidSpec" && strings.Contains(c.Message, why)
+		})
+	}
+
+	// Valid same-namespace TCP TunnelService resolves strictly to <name>.<ns>.svc.cluster.local:<port>.
+	create("team-a", "gateway", map[string]any{
+		"kind": "tcp",
+		"tcp": map[string]any{
+			"service": map[string]any{"name": "private-gw", "port": int64(8443)},
+		},
+		"labels": map[string]any{"team": "a"},
+	})
+	waitFor(t, ctx, func() bool { _, ok := agent.desired()["team-a/gateway"]; return ok })
+	svc := agent.desired()["team-a/gateway"]
+	if got, want := svc.backend.Addr(), "private-gw.team-a.svc.cluster.local:8443"; got != want {
+		t.Errorf("backend addr = %q, want %q", got, want)
+	}
+	if _, hasAccounts := svc.backend.(accounts); hasAccounts {
+		t.Error("tcp backend must not implement accounts")
+	}
+	if svc.advert.Kind != "tcp" || svc.advert.Labels["namespace"] != "team-a" || svc.advert.Labels["team"] != "a" {
+		t.Errorf("advert = %+v", svc.advert)
+	}
+
+	// In the exit node's own namespace, the service keeps its plain name while still scoping DNS to that namespace.
+	create("tunneler", "internal-gw", map[string]any{
+		"kind": "tcp",
+		"tcp": map[string]any{
+			"service": map[string]any{"name": "gw", "port": int64(9000)},
+		},
+	})
+	waitFor(t, ctx, func() bool { _, ok := agent.desired()["internal-gw"]; return ok })
+	if got, want := agent.desired()["internal-gw"].backend.Addr(), "gw.tunneler.svc.cluster.local:9000"; got != want {
+		t.Errorf("own-namespace backend addr = %q, want %q", got, want)
+	}
+
+	// SSRF and malformed specs are refused with InvalidSpec and never offered.
+	bad := []struct {
+		name string
+		spec map[string]any
+		why  string
+	}{
+		{"missing-tcp", map[string]any{"kind": "tcp"}, "spec.tcp.service"},
+		{"with-address", map[string]any{"kind": "tcp", "tcp": map[string]any{"address": "169.254.169.254:80"}}, "not address"},
+		{"with-creds", map[string]any{
+			"kind":        "tcp",
+			"tcp":         map[string]any{"service": map[string]any{"name": "gw", "port": int64(8443)}},
+			"credentials": map[string]any{"dsnRef": map[string]any{"kubernetesSecret": map[string]any{"name": "s", "key": "k"}}},
+		}, "takes no credentials"},
+		{"dot-name", map[string]any{"kind": "tcp", "tcp": map[string]any{"service": map[string]any{"name": "svc.other-ns", "port": int64(80)}}}, "RFC 1035"},
+		{"slash-name", map[string]any{"kind": "tcp", "tcp": map[string]any{"service": map[string]any{"name": "svc/path", "port": int64(80)}}}, "RFC 1035"},
+		{"ipv4-literal", map[string]any{"kind": "tcp", "tcp": map[string]any{"service": map[string]any{"name": "169.254.169.254", "port": int64(80)}}}, "RFC 1035"},
+		{"ipv6-literal", map[string]any{"kind": "tcp", "tcp": map[string]any{"service": map[string]any{"name": "::1", "port": int64(80)}}}, "RFC 1035"},
+		{"bad-port", map[string]any{"kind": "tcp", "tcp": map[string]any{"service": map[string]any{"name": "gw", "port": int64(70000)}}}, "between 1 and 65535"},
+		{"tcp-on-postgres", map[string]any{
+			"kind": "postgres",
+			"tcp":  map[string]any{"service": map[string]any{"name": "gw", "port": int64(5432)}},
+		}, `only valid for kind "tcp"`},
+	}
+	for _, tc := range bad {
+		create("team-a", tc.name, tc.spec)
+		invalid("team-a", tc.name, tc.why)
+		if _, ok := agent.desired()["team-a/"+tc.name]; ok {
+			t.Errorf("invalid tcp service %q was defined", tc.name)
+		}
+	}
+}

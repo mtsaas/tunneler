@@ -25,6 +25,7 @@ import (
 
 	"github.com/mtsaas/tunneler/internal/kube"
 	"github.com/mtsaas/tunneler/internal/redis"
+	"github.com/mtsaas/tunneler/internal/tcp"
 )
 
 // TunnelServiceGVR identifies the TunnelService custom resource. Its
@@ -44,6 +45,7 @@ type TunnelService struct {
 type TunnelServiceSpec struct {
 	Kind  string       `json:"kind"`
 	Redis redis.Config `json:"redis,omitempty"`
+	TCP   *tcp.Config  `json:"tcp,omitempty"`
 	// Credentials say where the administrative DSN is kept, for kinds that
 	// have one.
 	Credentials *Credentials `json:"credentials,omitempty"`
@@ -200,8 +202,22 @@ func (d *Discovery) upsert(ctx context.Context, obj any) {
 		return
 	}
 
-	// Only some kinds have credentials to fetch; a kubernetes service is
-	// reached with the exit node's own service account.
+	// Only some kinds have credentials to fetch; kubernetes and tcp services
+	// take none.
+	if ts.Spec.Kind == "tcp" && ts.Spec.Credentials != nil {
+		invalid := "a tcp service takes no credentials"
+		log.Warn("TunnelService is invalid; not offering it", "err", invalid)
+		d.drop(key)
+		d.setStatus(ctx, ts, false, "InvalidSpec", invalid)
+		return
+	}
+	if ts.Spec.Kind != "tcp" && ts.Spec.TCP != nil {
+		invalid := `spec.tcp is only valid for kind "tcp"`
+		log.Warn("TunnelService is invalid; not offering it", "err", invalid)
+		d.drop(key)
+		d.setStatus(ctx, ts, false, "InvalidSpec", invalid)
+		return
+	}
 	var dsn, sentinelDSN string
 	if ts.Spec.Credentials != nil {
 		dsn, err = d.resolveDSN(ctx, ts)
@@ -245,15 +261,21 @@ func (d *Discovery) upsert(ctx context.Context, obj any) {
 		return
 	}
 	labels["namespace"] = ts.Namespace
+	var tcpCfg tcp.Config
+	if ts.Spec.TCP != nil {
+		tcpCfg = *ts.Spec.TCP
+	}
 	svc, err := newService(ServiceConfig{
 		Name:        name,
 		Kind:        ts.Spec.Kind,
 		DSN:         dsn,
 		SentinelDSN: sentinelDSN,
 		Redis:       ts.Spec.Redis,
+		TCP:         tcpCfg,
 		Labels:      labels,
 		Roles:       ts.Spec.GrantableRoles,
 		Kubernetes:  kube.Config{ImpersonateUser: d.KubernetesUser},
+		namespace:   ts.Namespace,
 		untrusted:   true,
 	})
 	if err != nil {

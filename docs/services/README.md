@@ -8,6 +8,7 @@ them. Each kind of service has its own document:
 |---|---|---|
 | `postgres` | A temporary database account, and a local port for a database tool | [Postgres](postgres.md) |
 | `redis` | A temporary Redis ACL user, and local ports for Redis clients | [Redis](redis.md) |
+| `tcp` | A local port forwarded to a private TCP service in the namespace | [TCP](tcp.md) |
 | `kubernetes` | The Kubernetes API of the cluster, for `kubectl` and other tools | [Kubernetes](kubernetes.md) |
 
 Tunneler must be installed first: a coordinator, and an exit node in the
@@ -74,7 +75,7 @@ that tunneler sets:
 | Label | Value |
 |---|---|
 | `cluster` | The name of the cluster, from the exit node |
-| `kind` | `postgres`, `redis`, or `kubernetes` |
+| `kind` | `postgres`, `redis`, `tcp`, or `kubernetes` |
 | `name` | The name of the service, for example `shop/postgres` |
 | `namespace` | The namespace of the `TunnelService` |
 
@@ -92,6 +93,7 @@ of a role depends on the kind:
 |---|---|
 | `postgres` | A database role. The temporary account becomes a member of it |
 | `redis` | An ACL profile. The temporary user gets its command, key, and channel permissions |
+| `tcp` | Unused. No temporary account is provisioned |
 | `kubernetes` | A group. The cluster sees the person as a member of it |
 
 `grantableRoles` in the `TunnelService` is a limit. It lists the roles that
@@ -136,9 +138,9 @@ command lists them and asks you to select one. `name=<service>` always
 matches one service at most. With no labels, the command lists all services
 that you can reach.
 
-What the command does then depends on the kind. For `postgres` and `redis`, it opens
-local ports and continues to run. For `kubernetes`, it adds a context to your
-kubeconfig and stops. See the document of the kind.
+What the command does then depends on the kind. For `postgres`, `redis`, and `tcp`,
+it opens local ports and continues to run. For `kubernetes`, it adds a context to
+your kubeconfig and stops. See the document of the kind.
 
 For all kinds, a command after `--` runs with the connection in its
 environment, and nothing stays afterwards:
@@ -166,7 +168,7 @@ Audit records for every kind of target service have these fields:
 | `subject` | The same person, by the permanent ID from the identity provider |
 | `cluster` | The cluster of the service |
 | `target_service` | The name of the service being accessed |
-| `kind` | `postgres`, `redis`, or `kubernetes` |
+| `kind` | `postgres`, `redis`, `tcp`, or `kubernetes` |
 | `remote` | The address that the request came from. Behind an ingress, set `trusted_proxies` in the configuration of the coordinator. Without it, this is the address of the ingress |
 
 Every record has all of these fields. A field that does not apply is

@@ -10,6 +10,7 @@ import (
 	"github.com/mtsaas/tunneler/internal/kube"
 	"github.com/mtsaas/tunneler/internal/postgres"
 	"github.com/mtsaas/tunneler/internal/redis"
+	"github.com/mtsaas/tunneler/internal/tcp"
 )
 
 // dialFunc opens a connection to a service through one of its cluster's exit
@@ -32,12 +33,17 @@ type proxyConnection struct {
 // kind.
 type kind struct {
 	// proxy is set for kinds reached through sessions. The user asks for a
-	// session, an exit node provisions them a temporary account, and each
-	// connection of theirs is handed to proxy, which speaks the service's
-	// protocol with the client, admits only the session's account, records
-	// what the client does on audit, refusing what is not recorded first
-	// (see mustAudit), and closes client before returning.
+	// session, an exit node optionally provisions them a temporary account
+	// (when accounts is true), and each connection of theirs is handed to
+	// proxy, which forwards to the service (and, for protocol-aware kinds,
+	// admits only the session's account and records what the client does on
+	// audit, refusing what is not recorded first; see mustAudit), and closes
+	// client before returning.
 	proxy func(ctx context.Context, client net.Conn, dial dialFunc, s *api.Session, target proxyConnection, audit *slog.Logger) error
+
+	// accounts reports whether sessions of this kind provision temporary
+	// accounts on the exit node via OpCreateRole and drop them via OpDropRole.
+	accounts bool
 
 	// gateway is set for kinds reached per request, over HTTP. There is no
 	// session and no account: every request carries the user's login, and
@@ -74,6 +80,7 @@ func (k kind) access() string {
 
 var kinds = map[string]kind{
 	"postgres": {
+		accounts: true,
 		proxy: func(ctx context.Context, client net.Conn, dial dialFunc, s *api.Session, _ proxyConnection, audit *slog.Logger) error {
 			return postgres.Proxy(ctx, client, dial, s.Username, s.Database, func(message string, attrs ...any) error {
 				return mustAudit(ctx, audit, message, attrs...)
@@ -81,6 +88,7 @@ var kinds = map[string]kind{
 		},
 	},
 	"redis": {
+		accounts: true,
 		proxy: func(ctx context.Context, conn net.Conn, dial dialFunc, s *api.Session, target proxyConnection, audit *slog.Logger) error {
 			nodes := make([]redis.Node, len(target.Nodes))
 			for i, node := range target.Nodes {
@@ -99,6 +107,11 @@ var kinds = map[string]kind{
 					return mustAudit(ctx, audit, "command", "name", command, "arguments", arguments)
 				},
 			})
+		},
+	},
+	"tcp": {
+		proxy: func(ctx context.Context, client net.Conn, dial dialFunc, _ *api.Session, _ proxyConnection, _ *slog.Logger) error {
+			return tcp.Proxy(ctx, client, dial)
 		},
 	},
 	"kubernetes": {
