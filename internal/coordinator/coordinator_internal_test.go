@@ -3,9 +3,13 @@ package coordinator
 import (
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mtsaas/tunneler/internal/api"
 )
@@ -64,5 +68,51 @@ func TestResumeExpiredSessions(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d of %d expired sessions revoked", revoked, n)
 		}
+	}
+}
+
+func TestAuditUserAgentSanitization(t *testing.T) {
+	reqWithUA := func(ua string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		if ua != "" {
+			r.Header.Set("User-Agent", ua)
+		}
+		return r
+	}
+
+	if got := auditUserAgent(reqWithUA("")); got != "" {
+		t.Fatalf("empty UA = %q, want empty", got)
+	}
+	if got := auditUserAgent(reqWithUA("   \t\r\n  ")); got != "" {
+		t.Fatalf("whitespace UA = %q, want empty", got)
+	}
+	if attr := userAgentAttr(""); !attr.Equal(slog.Attr{}) {
+		t.Fatalf("userAgentAttr(\"\") = %v, want zero Attr", attr)
+	}
+	if got := auditUserAgent(reqWithUA("  my-app/1.2 tunneler-go/v0.10.0  ")); got != "my-app/1.2 tunneler-go/v0.10.0" {
+		t.Fatalf("trimmed UA = %q", got)
+	}
+	if got := auditUserAgent(reqWithUA("app/1\r\ninjected\x00\x7f/2")); got != "app/1injected/2" {
+		t.Fatalf("control chars UA = %q, want %q", got, "app/1injected/2")
+	}
+
+	// Length cap must respect UTF-8 rune boundaries.
+	longUTF8 := strings.Repeat("é", maxAuditUserAgentLen) // 2 bytes per rune
+	got := auditUserAgent(reqWithUA(longUTF8))
+	if len(got) > maxAuditUserAgentLen {
+		t.Fatalf("len(got) = %d, want <= %d", len(got), maxAuditUserAgentLen)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated UA is not valid UTF-8: %q", got)
+	}
+	if len(got) != maxAuditUserAgentLen {
+		t.Fatalf("len(got) = %d, want %d", len(got), maxAuditUserAgentLen)
+	}
+
+	// Odd prefix + 2-byte runes should cap at 255 bytes rather than splitting a rune.
+	oddUTF8 := "a" + strings.Repeat("é", maxAuditUserAgentLen)
+	gotOdd := auditUserAgent(reqWithUA(oddUTF8))
+	if len(gotOdd) != maxAuditUserAgentLen-1 || !utf8.ValidString(gotOdd) {
+		t.Fatalf("odd UTF-8 truncation len=%d valid=%v", len(gotOdd), utf8.ValidString(gotOdd))
 	}
 }

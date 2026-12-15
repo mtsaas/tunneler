@@ -258,7 +258,7 @@ func (s *session) attrs() slog.Attr {
 // createSession opens a session for id on svc, provisioning a temporary
 // account on the exit node when the service's kind uses accounts, and returns
 // the session (including its password when an account was provisioned).
-func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster string, svc api.Service, roles []string) (*api.Session, error) {
+func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster string, svc api.Service, roles []string, userAgent string) (*api.Session, error) {
 	k := kinds[svc.Kind]
 	if k.proxy == nil {
 		return nil, fmt.Errorf("this coordinator cannot open sessions on services of kind %q", svc.Kind)
@@ -318,7 +318,7 @@ func (c *Coordinator) createSession(ctx context.Context, id *Identity, cluster s
 	s.expiry = time.AfterFunc(ttl, func() { c.revoke(s.info.ID, "expired") })
 	c.mu.Unlock()
 	// The person gets the session only once it is on the trail.
-	if err := mustAudit(ctx, c.audit, "session created", s.attrs(), "roles", roles, "expires_at", s.info.ExpiresAt); err != nil {
+	if err := mustAudit(ctx, c.audit, "session created", s.attrs(), "roles", roles, "expires_at", s.info.ExpiresAt, userAgentAttr(userAgent)); err != nil {
 		c.revoke(s.info.ID, "the audit trail could not record it")
 		return nil, err
 	}
@@ -407,7 +407,7 @@ func (c *Coordinator) retryDrops(cluster string) {
 
 // serveSession proxies one client connection on behalf of a session, made
 // from remote. It closes conn before returning.
-func (c *Coordinator) serveSession(ctx context.Context, s *session, conn net.Conn, remote string, target proxyConnection) {
+func (c *Coordinator) serveSession(ctx context.Context, s *session, conn net.Conn, remote, userAgent string, target proxyConnection) {
 	defer conn.Close()
 	if !s.track(conn) {
 		return
@@ -417,7 +417,7 @@ func (c *Coordinator) serveSession(ctx context.Context, s *session, conn net.Con
 	dial := func(ctx context.Context) (net.Conn, error) {
 		return c.hub.call(ctx, s.info.Cluster, api.ExitRequest{Op: api.OpDial, Service: s.info.Service, NodeID: target.NodeID})
 	}
-	log := c.audit.With(s.attrs(), "remote", remote, "connection", rand.Text())
+	log := c.audit.With(s.attrs(), "remote", remote, userAgentAttr(userAgent), "connection", rand.Text())
 	if mustAudit(ctx, log, "connection opened") != nil {
 		return // closed unused; the sink's failure is on the operational log
 	}

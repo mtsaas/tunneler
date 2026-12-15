@@ -31,6 +31,37 @@ func String() string {
 	return "unknown"
 }
 
+const modulePath = "github.com/mtsaas/tunneler"
+
+// Token returns a compact, whitespace-free version identifier suitable for a
+// User-Agent product token (such as "v0.10.0", "ad4cab7", or "dev"). When
+// github.com/mtsaas/tunneler is embedded as a library in another Go module, it
+// reports the module's version from build info.
+func Token() string {
+	if tag != "" {
+		return tag
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == modulePath {
+				if dep.Replace != nil && dep.Replace.Version != "" && dep.Replace.Version != "(devel)" {
+					return dep.Replace.Version
+				}
+				if dep.Version != "" && dep.Version != "(devel)" {
+					return dep.Version
+				}
+			}
+		}
+		if info.Main.Path == modulePath && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return info.Main.Version
+		}
+	}
+	if rev := revision(); rev != "" {
+		return rev
+	}
+	return "dev"
+}
+
 func revision() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
