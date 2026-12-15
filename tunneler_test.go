@@ -573,6 +573,7 @@ func TestKubernetesGatewayEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rest RoundTrip: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("rest status = %d, want 200", resp2.StatusCode)
@@ -584,7 +585,28 @@ func TestKubernetesGatewayEndToEnd(t *testing.T) {
 		t.Fatalf("impersonated users = %v, want [alice@example.com bob@example.com]", seenUsers)
 	}
 
-	records := parseAuditTrail(t, auditBuf.String())
+	// The gateway writes each "kubernetes request" audit record after the HTTP
+	// response has been written, so wait briefly for both records to land.
+	var records []map[string]any
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		records = parseAuditTrail(t, auditBuf.String())
+		var gotAlice, gotBob bool
+		for _, rec := range records {
+			if rec["msg"] != "kubernetes request" {
+				continue
+			}
+			switch rec["user"] {
+			case "alice@example.com":
+				gotAlice = true
+			case "bob@example.com":
+				gotBob = true
+			}
+		}
+		if (gotAlice && gotBob) || time.Now().After(deadline) {
+			break
+		}
+	}
+
 	var sawHTTPClient, sawClientGo bool
 	for _, rec := range records {
 		if rec["msg"] != "kubernetes request" {
